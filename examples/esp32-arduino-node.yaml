@@ -1,0 +1,54 @@
+# Edge Net example: an ESP32 mesh node built with the Arduino framework. On
+# Arduino builds edge_net defines EDGE_NET_PANIC_CAPTURE and adds the linker
+# flags `-Wl,--wrap=esp_panic_handler` and `-Wl,-u,__wrap_esp_panic_handler`,
+# so the last panic backtrace survives a reset and is reported in the status
+# text sensor instead of being dropped by ESPHome's own crash handler.
+esphome:
+  name: edge-net-esp32-arduino-node
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  power_save_mode: none
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+edge_net:
+  mode: node

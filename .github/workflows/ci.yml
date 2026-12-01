@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene, bounds and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Scan for secrets, real addresses and private paths
+        run: python3 scripts/check_hygiene.py
+
+      - name: Compare firmware and HA mesh bounds
+        run: python3 scripts/check_bounds_parity.py
+
+      - name: Lint Python sources
+        run: uvx --from ruff==0.17.1 ruff check custom_components components scripts tests
+
+      - name: Check frontend syntax
+        run: node --check custom_components/edge_net/frontend/edge-net-panel.js
+
+  tests:
+    name: Python tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsodium-dev g++
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # `uv sync` fetches the interpreter the project requires (3.14).
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Run tests
+        run: uv run pytest -q
+
+  schema-tests:
+    name: ESPHome schema tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # ESPHome is the system under test here, not a test double: the T05 scope
+      # cases and the ESP8266 `mode: node` rejection groups must run against the
+      # real schema. Installing it into a separate interpreter keeps the project
+      # environment independent of the pinned firmware toolchain.
+      - name: Install ESPHome for the schema tests
+        run: |
+          uv venv --python 3.14 .venv-fw
+          uv pip install --python .venv-fw/bin/python esphome==2026.9.1 PyYAML
+
+      - name: Install test dependencies
+        run: uv sync --group dev
+
+      # EDGE_NET_ESPHOME_PYTHON is explicit on purpose: the test fails instead of
+      # skipping (neither "esphome" on PATH nor ESPHome in the pytest interpreter)
+      # when the schema interpreter is unavailable, so these groups cannot go
+      # silently unexercised in CI.
+      - name: Run ESPHome schema validation
+        env:
+          EDGE_NET_ESPHOME_PYTHON: ${{ github.workspace }}/.venv-fw/bin/python
+        run: uv run pytest -q tests/test_net_scope_schema.py
+
+  firmware-compile:
+    name: Firmware compile (${{ matrix.example }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        example:
+          - host-node
+          - esp32-idf-node
+          - esp32-arduino-node
+          - esp32c3-node
+          - esp32-gateway-zigbee
+          - esp8266-member
+          - bk7231t-node
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # Compile only: the lab never flashes hardware from CI.
+      - name: Compile ${{ matrix.example }}
+        run: uvx --from esphome==2026.9.1 esphome compile examples/${{ matrix.example }}.yaml
+
+      - name: Report binary size
+        if: always()
+        shell: bash
+        run: |
+          found=0
+          while IFS= read -r -d '' binary; do
+            found=1
+            bytes=$(stat -c %s "$binary")
+            printf '%s: %s bytes (%s KiB)\n' "$binary" "$bytes" "$((bytes / 1024))"
+          done < <(find . -path ./.git -prune -o -type f \( -name 'firmware*.bin' -o -name '*.uf2' \) -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "No flashable image was produced (host platform or compile-only example)."
+          fi

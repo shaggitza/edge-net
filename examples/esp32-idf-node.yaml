@@ -1,0 +1,64 @@
+# Edge Net example: an ESP32 mesh node built with the ESP-IDF framework. A
+# template binary sensor and a dimmable template light show how ordinary
+# ESPHome entities become mesh topics automatically.
+esphome:
+  name: edge-net-esp32-idf-node
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  # A mains-powered node must not miss beacon wake-ups between mesh hops.
+  power_save_mode: none
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+output:
+  - platform: template
+    id: example_light_output
+    type: float
+    write_action: []
+
+light:
+  - platform: monochromatic
+    id: example_light
+    name: Example light
+    output: example_light_output
+    gamma_correct: 1
+    default_transition_length: 0s
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+# `keep_lights` is the default: the mesh keeps the light's on/off state and
+# restores it after a reboot, even with HA offline.
+edge_net:
+  mode: node
+  keep_lights: true

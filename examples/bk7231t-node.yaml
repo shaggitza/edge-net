@@ -1,0 +1,69 @@
+# Edge Net example: a BK7231T mesh node on LibreTiny. A dimmable template
+# light and a relay switch exercise the full node path on a
+# generic-bk7231t-qfn32-tuya board.
+esphome:
+  name: edge-net-bk7231t-node
+
+bk72xx:
+  board: generic-bk7231t-qfn32-tuya
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+safe_mode:
+  num_attempts: 3
+  boot_is_good_after: 60s
+
+output:
+  - platform: template
+    id: example_light_output
+    type: float
+    write_action: []
+
+light:
+  - platform: monochromatic
+    id: example_light
+    name: Example light
+    output: example_light_output
+    gamma_correct: 1
+    default_transition_length: 0s
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+# LibreTiny builds lwIP from source; edge_net raises ARP_TABLE_SIZE to 40 so a
+# house-wide unicast mesh does not churn its ten default ARP entries.
+edge_net:
+  mode: node

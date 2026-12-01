@@ -1,0 +1,16 @@
+{
+  "title": "Edge Net",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Edge Net",
+        "description": "Edge Net coordinates Home Assistant with an ESPHome mesh of edge nodes. Rules are authored in Home Assistant, acknowledged as a derived snapshot by the mesh, and executed locally by the elected always-powered keepers. Setup is a single instance and requires no credentials on this step; nodes are enrolled separately."
+      }
+    },
+    "abort": {
+      "already_configured": "Edge Net is already configured.",
+      "single_instance_allowed": "Only a single Edge Net entry is supported. Remove the existing entry before adding another.",
+      "legacy_native_active": "The legacy edge_rules native entry is still enabled or loaded. Disable that entry (do not delete it while legacy edge_rules files remain installed) before activating Edge Net so that only one integration owns the mesh store."
+    }
+  }
+}

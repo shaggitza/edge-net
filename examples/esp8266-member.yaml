@@ -1,0 +1,55 @@
+# Edge Net example: an ESP8266 (1 MB flash) mesh member. A member does not
+# route, run rules or hold a public key: it joins one encrypted session to the
+# entry node HA picks, which represents its entities in the mesh.
+esphome:
+  name: edge-net-esp8266-member
+
+esp8266:
+  board: esp01_1m
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+safe_mode:
+  num_attempts: 3
+  boot_is_good_after: 60s
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+# A member must not set node-only keys (node_id, scopes, events, foreign,
+# zigbee2mqtt). `mode: member` on its own is a complete configuration.
+edge_net:
+  mode: member

@@ -1,0 +1,52 @@
+# Edge Net example: an ESP32-C3 (single-core RISC-V) mesh node built with the
+# ESP-IDF framework. A template binary sensor and relay switch show the
+# smallest useful node shape.
+esphome:
+  name: edge-net-esp32c3-node
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  power_save_mode: none
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+edge_net:
+  mode: node

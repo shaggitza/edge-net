@@ -1,0 +1,41 @@
+# Edge Net example: a Host (native process) mesh node with one binary sensor
+# and one switch. It needs no board or radio, so `esphome run host-node.yaml`
+# joins the mesh over the host's own network.
+esphome:
+  name: edge-net-host-node
+
+host: {}
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+# `node` mode relays for neighbours and can run the rules HA plans. The node ID
+# stays 0 until HA's certificate assigns one during enrolment.
+edge_net:
+  mode: node

@@ -1,0 +1,77 @@
+# Edge Net example: an ESP32 ESP-IDF gateway node that bridges zigbee2mqtt
+# devices and a plain BLE tag into the mesh. It advertises the gateway role, so
+# foreign devices are only bound while HA's certificate grants ROLE_GATEWAY.
+esphome:
+  name: edge-net-zigbee-gateway
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    # Example placeholder key only — replace with: openssl rand -base64 32
+    key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+  batch_delay: 0ms
+  reboot_timeout: 0s
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+  power_save_mode: none
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    password: "CHANGE_ME_OTA_PASSWORD"
+
+esp32_ble_tracker:
+  id: example_ble_tracker
+  scan_parameters:
+    active: false
+    continuous: true
+
+switch:
+  - platform: template
+    id: example_relay
+    name: Example relay
+    optimistic: true
+
+binary_sensor:
+  - platform: template
+    id: example_button
+    name: Example button
+  # A device that is not a mesh node; exported as a foreign topic.
+  - platform: ble_presence
+    id: example_ble_tag
+    name: Example BLE tag
+    # Locally administered documentation MAC, not a real device.
+    mac_address: "02:00:00:00:00:02"
+
+# End users: replace the local source below with the published release:
+#   external_components:
+#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [edge_net, edge_net_core, edge_native_core]
+
+edge_net:
+  mode: node
+  scopes:
+    - {scope: 1, type: ip}
+    # Genuine BLE advertisements carry exactly 27-byte datagrams.
+    - {scope: 2, type: ble, mtu: 27, cost: 5, ble_tracker_id: example_ble_tracker}
+  foreign: [example_ble_tag]
+  zigbee2mqtt:
+    # TEST-NET-1 documentation address; point this at your own broker.
+    broker: 192.0.2.10
+    port: 1883
+    base_topic: zigbee2mqtt
+    devices:
+      - {key: light.example_lamp, device: example_lamp, commandable: true}
+      - {key: binary_sensor.example_contact, device: example_contact, property: contact, invert: true}
