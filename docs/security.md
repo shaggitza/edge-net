@@ -1,9 +1,13 @@
 # Security model
 
-Edge Net is a local-automation protocol. It is designed so that a node cannot be talked into
-running somebody else's rules, and so that Home Assistant's authority is explicit, bounded
-and revocable. It is **not** a hardened internet-facing system, and this preview has not had
-a third-party security review.
+Edge Net is a local-automation protocol for a trusted network. Home Assistant's
+authority is explicit, bounded and revocable. Phase 4 safeguards have host/simulator
+ASan/UBSan coverage and earlier integration evidence from live Docker Home Assistant
+2026.10.2 E2E. The full Phase 4 rerun is pending. Physical-target evidence is
+compile-only for ESP32-IDF, ESP32-Arduino, ESP32-C3, ESP32-Zigbee, ESP8266 member
+and BK7231T. See [Limits](limits.md#what-is-verified-where).
+
+Independent third-party security review is pending.
 
 ## Trust anchor
 
@@ -40,8 +44,8 @@ Consequences you must plan for:
   action, so anyone who can call it — a Home Assistant user allowed to call services, or
   anything holding the node's API key and address — can control the node, including
   re-anchoring it to another Home Assistant. This matches ESPHome's own model, where the API
-  key already permits OTA. The per-boot session in the protocol rejects stale or replayed
-  requests; it is **not** an authentication layer on top of the API key.
+  key already permits OTA. The management session and 128-bit client token correlate
+  replies and fence stale requests within the authenticated ESPHome API connection.
 
 ## Signed catalogs and rules
 
@@ -52,16 +56,21 @@ set as one signed bundle:
 | --- | --- |
 | `ENM1` | Catalog: epoch, per-rule digest and candidates. Signed. |
 | `ENU1` | Bundle: the catalog plus every encoded rule. |
-| `ENR2` | One action rule (a command, retried until 30 s after issue, never after). |
+| `ENR2` | One action rule. Remote command admission and retries use a 30 s horizon. |
 | `ENR3` | One state rule (`ENR2` plus a mode byte; commands are also desired state). |
 | `ENK2` | Credential/key record installed on a node (certificate, roles, generation, keys). |
 
 Nodes enforce the contract independently:
 
 - a rule must hash to the digest the signed catalog lists for it;
-- a bundle whose catalog epoch is older than the one a node holds is refused as stale;
-- a node executes only rules from the catalog it holds, and publishers re-check every
-  subscription lease against the rule and the subscriber's certificate before sending data;
+- a bundle below the active or durable retirement epoch is refused as stale, including
+  on restore;
+- a node executes only armed rules from its current catalog. Publishers check
+  subscription leases against the rule and the subscriber certificate. Receivers
+  check the `CMD2` catalog epoch, rule digest, grant and command binding before dispatch;
+- desired-state owners order writes from the same producer by the 64-bit `(boot, seq)`
+  identifier and persist ordering evidence before dispatch. Recovered replicas alone
+  cannot authorize a physical write;
 - `ENK2` records are accepted only from the anchor holder, and every record is persisted
   before it is acknowledged.
 
@@ -79,19 +88,23 @@ A certificate carries the node ID, its Ed25519 public key, a role set (`RELAY`, 
 - **Revocation floods.** It reaches nodes through the mesh and directly from Home Assistant
   (`cert` control operation) for connected nodes. A node that learns of its own revocation
   stops routing and executing immediately.
-- **Revoking a member** removes its record from its entry node.
+- **Revoking a member** journals removal for every possible entry host and retries
+  outstanding removals on reconnect.
 
-Revocation is the supported answer to a lost or stolen device. Revoking also releases the
-rules the node might still hold: they fail over to other candidates, or return to Home
-Assistant, once the remaining candidates report a later epoch.
+Revocation lets the mesh elect another eligible executor. HA keeps separate track of
+the revoked enrollment until the node confirms its own revocation on an authenticated
+connection. It sends the signed revocation on reconnect if the node has yet to confirm
+it. Peer reports alone cannot clear this fence. The HA guard stays `pending` until
+`release()` commits the handback after collecting the required durable retirement proofs.
 
-Physical isolation is the honest limit: a node that is powered off, offline and out of radio
-range cannot be told anything. If it returns with an old catalog, the guard keeps affected
-rules `pending` instead of letting Home Assistant run a duplicate. Reach it, or keep the
-guard.
+An isolated node can retain its old catalog. Losing contact with that node leaves
+its outstanding handback obligations in place.
 
 ## Session crypto
 
+- **Discovery.** Unsigned HELLOs can advertise link reachability and a topology
+  summary. Verified signed advertisements govern the peer boot used for execution
+  authority. An unsigned boot claim cannot invalidate that authority.
 - **Pairwise channel.** X25519 over the Ed25519 keys (Edwards to Montgomery conversion) →
   HKDF → ChaCha20-Poly1305. Both peers' boot counters are bound into the key, so messages
   from an earlier boot cannot be replayed. It carries catalog and rule fetches, subscription
@@ -141,13 +154,16 @@ block has no MQTT client at all.
 - The reduced `edge_recovery` component used in the private lab is **not part of this
   package**. Public nodes carry the normal ESPHome recovery story only.
 
+G2 requires at least four always-powered nodes and a member on owner-supplied
+hardware. Power-cut flash endurance, RF timing, hardware clock drift and
+authenticated member-side CAPS negotiation still require qualification.
+
 ## What is out of scope
 
 - Protecting against an attacker who already holds the Home Assistant API token, the node's
   ESPHome API key, or physical access to the device.
 - Multi-tenant isolation, internet exposure, or a hostile local network.
-- Guaranteed erasure of secrets from memory; firmware is built without exceptions and
-  allocations fail hard, so there is no sanitizer-grade secret lifetime guarantee.
+- Guaranteed erasure of secrets from memory.
 - Exactly-once physical actuation. Dedupe covers the same event during a failover overlap;
   power loss between decision and effect can lose an action.
 

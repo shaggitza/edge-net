@@ -9,6 +9,18 @@ static std::string gateway_stream(size_t id) {
   auto &bytes = esphome::socket::streams.at(id);
   return {bytes.begin(), bytes.end()};
 }
+// H03/H04: an install/remove rebuild completes with one compact correlated ACK
+// under the fresh session, never the full diagnostic status report.
+static void compact_member_ack(const std::string &reply, uint32_t request, const char *result,
+                               const std::string &session, uint32_t node, uint32_t epoch) {
+  CHECK(session.size() == 16);
+  for (char c : session) CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+  auto expected = "{\"schema\":2,\"request\":" + std::to_string(request) +
+      ",\"result\":\"" + result + "\",\"session\":\"" + session + "\",\"node\":" +
+      std::to_string(node) + ",\"epoch\":" + std::to_string(epoch) + "}";
+  CHECK(reply == expected);
+  CHECK(reply.find("\"topics\"") == std::string::npos && reply.find("\"counters\"") == std::string::npos);
+}
 static void gateway_r3() {
   using namespace esphome::socket;
   for (const std::string loss : {"gateway", "suspend", "revoke", "fault", "reset"})
@@ -183,9 +195,14 @@ static void controls_r3(const std::string &directory) {
   f.component.prepare_rebuild(directory, f.store); f.stage(); f.trace("pre_rebuild");
   auto publications = f.reply.publications; auto calls = sdk_management_random_calls;
   old = f.component.incarnation();
-  f.issue(old, "member", ",\"member\":8,\"generation\":1,\"key\":\"" + management_hex(SymmetricKey{}) + "\",\"topics\":\"1switch.other\"");
+  auto rebuild = ++f.request_id;
+  f.component.request("{\"schema\":2,\"request\":" + std::to_string(rebuild) +
+      ",\"session\":\"" + old + "\",\"op\":\"member\",\"member\":8,\"generation\":1,\"key\":\"" +
+      management_hex(SymmetricKey{}) + "\",\"topics\":\"1switch.other\"}");
   CHECK(f.component.incarnation() != old && sdk_management_random_calls == calls + 2 && !f.component.node().fault());
-  CHECK(!f.component.staged() && f.reply.publications == publications);
+  CHECK(!f.component.staged() && f.reply.publications == publications + 1);
+  compact_member_ack(f.reply.state, rebuild, "ok", f.component.incarnation(),
+                     f.component.node().id(), f.component.node().epoch());
   CHECK(esphome::socket::closes == closes + 1 && !f.component.gateway().connected());
   esphome::socket::write_budget = SIZE_MAX; esphome::sdk_millis += 31000; gateway_connect(f);
   CHECK(gateway_stream(stream).find("/set") == std::string::npos && gateway_stream(esphome::socket::streams.size()-1).find("/set") == std::string::npos);

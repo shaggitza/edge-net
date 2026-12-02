@@ -318,7 +318,11 @@ static void physical_control() {
   CHECK(fixture::attempts.size() == 1 && fixture::attempts[0].destination == htonl(0x0a0000ff));
   auto &e = fixture::addressed_endpoints[{address(1), 10001}];
   e.outcomes = {-1, 3, 9999}; fixture::attempts.clear();
-  for (unsigned i = 0; i < 3; ++i) CHECK(a.send(1, hello, 2));  // bool ignores outcomes.
+  // R06: local sendto() failures and short writes report false so the node keeps
+  // the datagram queued for backpressure retry; only a complete write returns true.
+  CHECK(!a.send(1, hello, 2));
+  CHECK(!a.send(1, hello, 2));
+  CHECK(a.send(1, hello, 2));
   CHECK(fixture::attempts[0].result == -1 && fixture::attempts[1].result == 3 &&
         fixture::attempts[2].result == ssize_t(hello.size()));
   a.clear_links(); fixture::attempts.clear(); CHECK(!a.send(1, hello, 2)); CHECK(fixture::attempts.empty());
@@ -543,85 +547,108 @@ static void repair_merge() {
   CHECK(w.until(60000));
   std::printf("partition merge verified generations/LSA versions+signatures/routes all4 recovered_ms=%u\n", millis() - start);
 }
-static void peer_hello(NodeId local, NodeId peer, unsigned scope, uint16_t mtu) {
-  Hello h{peer, 1, true, uint8_t(scope), 0, 0, {local}};
+static void peer_hello(NodeId local, NodeId peer, unsigned scope, uint16_t mtu, uint32_t summary) {
+  Hello h{peer, 1, true, uint8_t(scope), summary, 0, {local}};
   std::vector<uint8_t> p{'E', 'N', VERSION, uint8_t(PacketType::HELLO), 1, peer, BROADCAST, BROADCAST, 0, 0, 0, 1};
   CHECK(encode_hello(h, p)); uint16_t fid = 0; Vec<std::vector<uint8_t>> ds;
   CHECK(frame_link(uint8_t(scope), peer, mtu, fid, p, ds));
   for (auto &d : ds) input(address(local), scope, address(peer), d);
 }
+static std::vector<uint8_t> whole_packet(const std::vector<uint8_t> &frame) {
+  CHECK(frame.size() > LINK_HEADER + PACKET_HEADER && frame[4] == 0);
+  return {frame.begin() + LINK_HEADER, frame.end()};
+}
+static void check_direct_packet(const std::vector<uint8_t> &packet, PacketType type, NodeId from, NodeId to) {
+  CHECK(packet.size() > PACKET_HEADER);
+  CHECK(packet[3] == uint8_t(type) && packet[4] == 1 && packet[5] == from && packet[6] == to && packet[7] == to);
+}
+enum class BootstrapRecord : uint8_t { CERT, LSA };
+constexpr size_t BOOTSTRAP_FIELDS = 2 + 2 * sizeof(uint32_t) + 12;  // Direction, kind, boots, challenge.
+static void check_bootstrap(const std::vector<uint8_t> &packet, NodeId from, NodeId to,
+                            bool reply, BootstrapRecord kind) {
+  check_direct_packet(packet, PacketType::BOOTSTRAP, from, to);
+  CHECK(packet.size() >= PACKET_HEADER + BOOTSTRAP_FIELDS);
+  CHECK(packet[PACKET_HEADER] == uint8_t(reply) && packet[PACKET_HEADER + 1] == uint8_t(kind));
+  if (!reply) CHECK(packet.size() == PACKET_HEADER + BOOTSTRAP_FIELDS);
+}
 static void dependency_order() {
-  Adapter sender, receiver;
-  sender.init(1, 4, 27, LinkType::BLE, false);
-  receiver.init(1, 5, 27, LinkType::BLE, false, &sender.root);
-  fixture::binding_address = address(4); sender.open_sockets();
+  constexpr uint16_t mtu = 27;
+  Adapter donor, receiver;
+  donor.init(1, 4, mtu, LinkType::BLE, false);
+  receiver.init(1, 5, mtu, LinkType::BLE, false, &donor.root);
+  fixture::binding_address = address(4); donor.open_sockets();
   fixture::binding_address = address(5); receiver.open_sockets();
-  CHECK(sender.core().install_cert(encode_cert(*receiver.core().certs().find(5))) == Install::OK);
-  CHECK(!receiver.core().certs().find(4));  // The dependency missing in the seeded failure.
+  CHECK(donor.core().install_cert(encode_cert(*receiver.core().certs().find(5))) == Install::OK);
+  CHECK(!receiver.core().certs().find(4) && !receiver.core().lsas().find(4));
+  donor.tick(); receiver.tick();
   fixture::clock_ms += 2010;
-  peer_hello(4, 5, 1, 27); peer_hello(5, 4, 1, 27);
-  receiver.tick();  // Establish its reciprocal own LSA; discard its output.
-  sender.tick();  // Admit HELLO's mismatch: rank0 sync_at is now+1, unchanged.
-  for (auto &f : sender.frames) CHECK(f.to != 5);
-  sender.frames.clear(); fixture::attempts.clear();
-  fixture::clock_ms += 10;
-  auto start = millis();
-  sender.tick();  // Exactly ONE atomic repair pass; no later sender retry.
-  const auto attempts = fixture::attempts;
-  bool cert_at_lsa = false;
-  unsigned cert_at = 0, lsa_at = 0, records = 0, delivered = 0, first_type = 0, first_node = 0;
-  uint64_t delivered_bytes = 0;
-  Reassembler observer; LinkHeader header; std::vector<uint8_t> packet;
-  auto rejected_before = receiver.core().counters().rejected;
-  for (auto &f : sender.frames) if (f.to == 5) {
-    CHECK(f.at == start && f.bytes.size() <= 27);
-    // Match actual full sendto acceptance, not Platform::send's boolean. The
-    // inert wire delivers only these addressed records, sequentially, without
-    // RNG/loss. Receiver ticks use the real production RX/auth/reassembly path.
-    bool full = false;
-    for (auto &attempt : attempts)
-      if (attempt.source == address(4) && attempt.port == 10001 && attempt.bytes == f.bytes &&
-          attempt.result == ssize_t(f.bytes.size())) full = true;
-    CHECK(full);
-    fixture::clock_ms += 10;
-    auto complete = observer.receive(f.bytes.data(), f.bytes.size(), 1, 27, millis(), header, packet);
-    CHECK(complete != Reassembler::Result::INVALID);
-    if (complete == Reassembler::Result::COMPLETE) {
-      ++records;
-      if (records == 1) { first_type = packet[3]; first_node = packet[PACKET_HEADER + 4]; }
-      if (packet[3] == uint8_t(PacketType::LSA)) {
-        CHECK(packet[PACKET_HEADER + 4] == 4);
-        // The actual receiver's authority state immediately BEFORE the last
-        // LSA fragment, not an inference from the sender's record order.
-        cert_at_lsa = receiver.core().certs().usable(4) != nullptr;
-        lsa_at = millis() - start;
-      } else {
-        CHECK(packet[3] == uint8_t(PacketType::CERT));
-        CHECK(packet[PACKET_HEADER + 4] == 4 || packet[PACKET_HEADER + 4] == 5);
+  donor.tick(); receiver.tick();
+  fixture::clock_ms += 2010;
+  donor.tick(); receiver.tick();  // Advertise the digests after the initial keeper LSAs.
+  // Seed the receiver's mismatch and the donor's reciprocal adjacency. Only
+  // addressed traffic crosses the inert wire, so ordinary floods cannot heal it.
+  peer_hello(4, 5, 1, mtu, donor.last_hello.summary);
+  peer_hello(5, 4, 1, mtu, receiver.last_hello.summary ^ 1);
+  donor.frames.clear(); donor.tick();
+  receiver.frames.clear(); receiver.tick();
+  for (const auto &f : donor.frames) CHECK(f.to != 5);
+  for (const auto &f : receiver.frames) CHECK(f.to != 4);
+  const auto rejected_before = receiver.rejected();
+
+  unsigned exchanges = 0, delivered = 0;
+  const uint32_t start = millis() + 10;
+  Reassembler requests, replies;
+  Lsa served_lsa;
+  auto recovered = [&] {
+    return receiver.core().lsas().find(4) && find_route(receiver.core().routes(), 4);
+  };
+  auto forward = [&](Adapter &source, NodeId to, Reassembler &observer, bool reply) {
+    const NodeId from = source.core().id();
+    source.frames.clear(); fixture::attempts.clear(); source.tick();
+    // The verified route ends the bootstrap trace. The same turn can start
+    // normal inventory reconciliation with the now-verified donor.
+    if (!reply && recovered()) return;
+    for (const auto &f : source.frames) {
+      if (!valid_node(f.to)) continue;
+      CHECK(f.to == to && f.scope == 1 && f.bytes.size() <= mtu);
+      auto full = std::count_if(fixture::attempts.begin(), fixture::attempts.end(), [&](const auto &attempt) {
+        return attempt.source == address(from) && attempt.destination == address(BROADCAST) &&
+               attempt.port == 10001 && attempt.bytes == f.bytes &&
+               attempt.result == ssize_t(f.bytes.size());
+      });
+      CHECK(full == 1);
+      LinkHeader header;
+      std::vector<uint8_t> packet;
+      auto result = observer.receive(f.bytes.data(), f.bytes.size(), 1, mtu, millis(), header, packet);
+      CHECK(result != Reassembler::Result::INVALID && header.fragment && header.sender == from);
+      if (result == Reassembler::Result::COMPLETE) {
+        CHECK(exchanges < 4 && reply == bool(exchanges % 2));
+        bool lsa = exchanges >= 2;
+        check_bootstrap(packet, from, to, reply, lsa ? BootstrapRecord::LSA : BootstrapRecord::CERT);
+        CHECK(bool(receiver.core().certs().usable(4)) == lsa && !receiver.core().lsas().find(4));
+        if (reply && lsa) {
+          size_t offset = PACKET_HEADER + BOOTSTRAP_FIELDS;
+          CHECK(packet.size() > offset + SIGNATURE);
+          CHECK(decode_lsa(packet.data() + offset, packet.size() - offset - SIGNATURE, served_lsa));
+          CHECK(served_lsa.node == 4 && served_lsa.boot == donor.core().boot_count());
+        }
+        ++exchanges;
       }
+      input(address(to), 1, address(from), f.bytes);
+      ++delivered;
     }
-    input(address(5), 1, address(4), f.bytes); ++delivered; delivered_bytes += f.bytes.size();
-    receiver.tick();
-    if (!cert_at && receiver.core().certs().usable(4)) cert_at = millis() - start;
+  };
+  for (fixture::clock_ms = start; millis() - start < 3000 && !recovered(); fixture::clock_ms += 10) {
+    forward(receiver, 4, requests, false);
+    if (!recovered()) forward(donor, 5, replies, true);
   }
-  while (millis() - start < 3000) { fixture::clock_ms += 10; receiver.tick(); }
-  auto *lsa = receiver.core().lsas().find(4);
-  bool route = find_route(receiver.core().routes(), 4);
-  bool current_boot = lsa && lsa->boot == sender.core().boot_count();
-  bool cert_first = first_type == unsigned(PacketType::CERT);
-  auto rejected = receiver.core().counters().rejected - rejected_before;
-  std::printf("atomic dependency no_RNG no_loss admission_passes=1 atomic_repair_passes=1 records_same_pass=%u framed/full/delivered=%u bytes=%llu cert_first=%u cert4_accepted_ms=%u complete_LSA4_ms=%u cert_at_LSA=%u verified_current_boot_LSA4=%u reciprocal_route=%u actual_rejected=%u (socket_emulation_not_radio)\n",
-    records, delivered, (unsigned long long)delivered_bytes, cert_first, cert_at, lsa_at, cert_at_lsa, current_boot, route, rejected);
-  std::fflush(stdout);
-  CHECK(records == 3 && delivered == 20 && first_node == 4 && cert_at && lsa_at);
-  // A characterization control for BOTH frozen orders, not an xfail. The
-  // original negative control must demonstrate the missing-authority rejection;
-  // the cert-first experiment must demonstrate actual verified boot + route.
-  if (cert_first) {
-    CHECK(cert_at < lsa_at && cert_at_lsa && current_boot && route && !rejected);
-  } else {
-    CHECK(first_type == unsigned(PacketType::LSA) && lsa_at < cert_at && !cert_at_lsa && !lsa && !route && rejected == 1);
-  }
+  CHECK(exchanges == 4 && recovered() && receiver.rejected() == rejected_before);
+  const auto *installed_cert = receiver.core().certs().usable(4);
+  CHECK(installed_cert && *installed_cert == *donor.core().certs().find(4));
+  const auto *installed_lsa = receiver.core().lsas().find(4);
+  CHECK(installed_lsa->version() == served_lsa.version() && installed_lsa->signature == served_lsa.signature);
+  std::printf("dependency selective bootstrap cert then LSA exchanges=%u full/delivered=%u recovery_ms=%u\n",
+              exchanges, delivered, millis() - start);
 }
 // Observation controls use only the actual public RX/loop/transport seams.
 static void observed_hello(Adapter &a, NodeId peer = 2, unsigned scope = 1,
@@ -636,6 +663,15 @@ static unsigned repairs(const Adapter &a, unsigned scope = 0) {
   unsigned n = 0;
   for (auto &f : a.frames) if (valid_node(f.to) && (!scope || f.scope == scope)) ++n;
   return n;
+}
+static void check_cert_pull(Adapter &a, unsigned scope = 1, NodeId peer = 2) {
+  CHECK(repairs(a, scope) == 1);
+  for (const auto &f : a.frames) {
+    if (f.scope != scope || !valid_node(f.to)) continue;
+    CHECK(f.to == peer);
+    CHECK(f.bytes.size() > LINK_HEADER && f.bytes[3] == a.core().id());
+    check_bootstrap(whole_packet(f.bytes), a.core().id(), peer, false, BootstrapRecord::CERT);
+  }
 }
 static void observation_metadata() {
   Adapter a; a.init(4);
@@ -695,8 +731,10 @@ static void observation_release(const std::string &mode) {
   else if (mode == "vanished") a.clear_links();
   else if (mode == "unsupported") a.unsupported();
   else CHECK(false);
-  a.frames.clear(); fixture::clock_ms += 10; a.tick(); CHECK(repairs(a) == 2);
-  std::printf("observation release=%s repair2 immediately (negative grants no authority)\n", mode.c_str());
+  a.frames.clear(); fixture::clock_ms += 10; a.tick();
+  CHECK(repairs(a) == 1); check_cert_pull(a);
+  CHECK(!a.core().certs().find(2) && !a.core().lsas().find(2));
+  std::printf("observation release=%s certificate pull immediately (negative grants no authority)\n", mode.c_str());
 }
 static void observation_turn_bound() {
   Adapter a; a.init(4); a.tick(); observed_hello(a, 2, 4); a.tick();
@@ -715,8 +753,8 @@ static void observation_turn_bound() {
     a.tick(); fixture::service_check_cost_ms = 0;
     if (t < MAX_SCOPES * Q) CHECK(!repairs(a, 4));
   }
-  CHECK(repairs(a, 4) == 2);
-  std::puts("observation B=MAX_SCOPES*Q subsequent core turns, unvisited/zero consumed, repair2 PASS");
+  CHECK(repairs(a) == 1); check_cert_pull(a, 4);
+  std::puts("observation B=MAX_SCOPES*Q subsequent core turns, unvisited/zero consumed, certificate pull PASS");
 }
 static void observation_ingress(bool member) {
   Adapter a; a.init(1); a.tick(); observed_hello(a); a.tick();
@@ -734,7 +772,7 @@ static void observation_ingress(bool member) {
   fixture::clock_ms+=10; a.frames.clear(); a.tick(); CHECK(!repairs(a));
   const auto rejected=a.rejected();
   for(unsigned t=0;t<QT;++t) { fixture::clock_ms+=10; a.frames.clear(); a.tick(); if(t<QT-1) CHECK(!repairs(a)); }
-  CHECK(repairs(a)==2 && a.rejected()==rejected);
+  CHECK(repairs(a) == 1 && a.rejected() == rejected); check_cert_pull(a);
   std::printf("observation consumedQ+1 %s frames exhaustQ despite zero core rejection PASS\n",member?"member-host handled":"valid unrelated HELLO");
 }
 static void observation_nonrenew() {
@@ -765,8 +803,7 @@ static void observation_nonrenew() {
     charged += fixture::endpoints[10001].consumed-before;
     if(t<QT-1) CHECK(!repairs(a));
   }
-  CHECK(charged==Q+1 && repairs(a)==3);
-  for(auto &f:a.frames) if(valid_node(f.to)) CHECK(f.to==3);
+  CHECK(charged == Q+1 && repairs(a) == 1); check_cert_pull(a, 1, 3);
   // RELEASED cannot re-arm while temporarily ineligible: changing2's summary
   // moves sync_at6s. Isolate one pending candidate for this control.
   fixture::endpoints[10001].packets.clear();
@@ -775,7 +812,7 @@ static void observation_nonrenew() {
   fixture::endpoints[10001].packets.clear(); observed_hello(b,2,1,123); queue(1,200);
   for(unsigned t=0;t<QT;++t) { fixture::clock_ms+=10; b.frames.clear(); b.tick(); CHECK(!repairs(b)); }
   // Episode released while2 was ineligible. Keep ingress unfinished at due time.
-  fixture::clock_ms+=6001; b.frames.clear(); b.tick(); CHECK(repairs(b)==2);
+  fixture::clock_ms+=6001; b.frames.clear(); b.tick(); CHECK(repairs(b) == 1); check_cert_pull(b);
   std::puts("observation candidate/localDB/summary changes no renewal; released ineligible bypass PASS");
 }
 static void observation_lifecycle() {
@@ -792,7 +829,7 @@ static void observation_lifecycle() {
   // new incarnation allowance, not stale metadata or the old remaining3.
   a.replace_socket(1); fixture::clock_ms+=10; a.frames.clear(); a.tick(); CHECK(!repairs(a));
   for(unsigned t=0;t<QT-1;++t) { fixture::clock_ms+=10; a.frames.clear(); a.tick(); CHECK(!repairs(a)); }
-  fixture::clock_ms+=10; a.frames.clear(); a.tick(); CHECK(repairs(a)==2);
+  fixture::clock_ms+=10; a.frames.clear(); a.tick(); CHECK(repairs(a) == 1); check_cert_pull(a);
   // Valid configuration replacement resets link state (including MTU/type).
   a.reconfigure(27,LinkType::BLE); a.frames.clear(); fixture::clock_ms+=10; a.tick(); CHECK(!repairs(a));
   observed_hello(a,2,1,0,27); a.tick(); fixture::clock_ms+=10;
@@ -820,22 +857,103 @@ static void observation_multiscope() {
     fixture::clock_ms+=10; a.frames.clear(); a.tick();
     if(t<Q) CHECK(!repairs(a));
   }
-  CHECK(repairs(a)==8);
-  for(unsigned s=1;s<=4;++s) {
-    CHECK(repairs(a,s)==2);
-    for(auto &f:a.frames) if(f.scope==s&&valid_node(f.to)) CHECK(f.to==2);
-  }
+  CHECK(repairs(a) == MAX_SCOPES);
+  for (unsigned s = 1; s <= MAX_SCOPES; ++s) check_cert_pull(a, s, 2);
   // Next shared slot retains original ID round robin. All four scopes receive
   // their own nonrenewable episode, with one actual consumed datagram/pass.
   fixture::clock_ms+=6001; a.frames.clear(); a.tick(); CHECK(!repairs(a));
-  for(unsigned t=0;t<Q;++t) { fixture::clock_ms+=10; a.frames.clear(); a.tick(); }
-  CHECK(repairs(a)==8);
-  for(auto &f:a.frames) if(valid_node(f.to)) CHECK(f.to==3);
-  std::puts("observation four scopes Q independent, RX fair1/scope/turn, original repair RR2 then3 PASS");
+  for (unsigned t = 1; t <= Q; ++t) {
+    fixture::clock_ms += 10; a.frames.clear(); a.tick();
+    if (t < Q) CHECK(!repairs(a));
+  }
+  CHECK(repairs(a) == MAX_SCOPES);
+  for (unsigned s = 1; s <= MAX_SCOPES; ++s) check_cert_pull(a, s, 3);
+  std::puts("observation four scopes Q independent, RX fair1/scope/turn, bootstrap RR2 then3 PASS");
+}
+constexpr size_t REPAIR_TAG_BYTES = 16;
+constexpr uint8_t INVENTORY_END_CURSOR = 255;
+static Reader inventory_body(const std::vector<uint8_t> &packet, NodeId from, NodeId to, bool reply) {
+  check_direct_packet(packet, PacketType::REPAIR, from, to);
+  CHECK(packet.size() > PACKET_HEADER + REPAIR_TAG_BYTES);
+  Reader body(packet.data() + PACKET_HEADER, packet.size() - PACKET_HEADER - REPAIR_TAG_BYTES);
+  CHECK(body.u8() == uint8_t(Inner::INV_PAGE) && body.u8() == uint8_t(reply));
+  return body;
+}
+static uint32_t check_initial_inventory_request(const std::vector<uint8_t> &frame, NodeId from, NodeId to) {
+  const auto packet = whole_packet(frame);
+  auto body = inventory_body(packet, from, to, false);
+  auto session = body.u32();
+  CHECK(session && body.u32() == 0 && body.u8() == 0 && body.u8() == 0 && body.u8() == 0 && body.complete());
+  return session;
+}
+static void finish_equal_inventory(Adapter &receiver, Adapter &donor, const std::vector<uint8_t> &first_request) {
+  const NodeId requester = receiver.core().id(), peer = donor.core().id();
+  const auto session = check_initial_inventory_request(first_request, requester, peer);
+  input(address(peer), 1, address(requester), first_request);
+  uint32_t token = 0;
+  uint8_t cursor = 0;
+  bool closed = false;
+  std::set<std::pair<uint8_t, NodeId>> records;
+  // Finish one replay through real replies. Shared IP pacing applies between
+  // pages, after the fixed observation window checked for all eleven replays.
+  auto tick = [&](Adapter &source, NodeId to, bool reply) {
+    const NodeId from = source.core().id();
+    fixture::attempts.clear(); source.frames.clear(); source.tick();
+    for (const auto &f : source.frames) {
+      if (!valid_node(f.to)) continue;
+      CHECK(f.scope == 1 && f.to == to);
+      const auto packet = whole_packet(f.bytes);
+      auto body = inventory_body(packet, from, to, reply);
+      CHECK(body.u32() == session);
+      auto snapshot = body.u32();
+      CHECK(snapshot && (!token || snapshot == token) && body.u8() == cursor);
+      token = snapshot;
+      auto next = body.u8(), count = body.u8();
+      if (reply) {
+        CHECK(count && (next == INVENTORY_END_CURSOR || next == cursor + count));
+        for (unsigned i = 0; i < count; ++i) {
+          auto kind = body.u8(), node = body.u8();
+          auto version = body.u64();
+          CHECK(body.good() && kind <= 1 && valid_node(node) && records.emplace(kind, node).second);
+          if (kind == 0) {
+            const auto *held = receiver.core().certs().find(node);
+            CHECK(held && held->generation == version);
+          } else {
+            const auto *held = node == requester ? &receiver.last_originated : receiver.core().lsas().find(node);
+            CHECK(held && held->node == node && held->version() == version);
+          }
+        }
+        cursor = next;
+      } else {
+        CHECK(!next && !count);
+        closed = cursor == INVENTORY_END_CURSOR;
+      }
+      CHECK(body.complete());
+      auto full = std::count_if(fixture::attempts.begin(), fixture::attempts.end(), [&](const auto &attempt) {
+        return attempt.source == address(from) && attempt.destination == address(to) && attempt.port == 10001 &&
+               attempt.bytes == f.bytes && attempt.result == ssize_t(f.bytes.size());
+      });
+      CHECK(full == 1);
+      input(address(to), 1, address(from), f.bytes);
+    }
+  };
+  for (unsigned elapsed = 0; elapsed < 3000 && !closed; elapsed += 10) {
+    fixture::clock_ms += 10;
+    tick(donor, requester, true);
+    tick(receiver, peer, false);
+  }
+  CHECK(closed && records.size() == 46);
+  tick(donor, requester, true);  // Deliver the close and require no further reply.
 }
 static void observation_replay(bool mismatch) {
   Wire w; w.neighbours = 32; for (NodeId id = 1; id <= 23; ++id) w.add(id);
   CHECK(w.until_current_origin(120000)); w.run(60000); CHECK(w.current_origin_equal());
+  // Equal databases can still have stale cached HELLOs from the latest LSA
+  // refresh. Let fresh summaries reach the peers before injecting the replay.
+  w.run(6000);
+  CHECK(w.current_origin_equal());
+  const auto current_summary = w.nodes[22]->last_hello.summary;
+  for (const auto &entry : w.nodes) CHECK(entry.second->last_hello.summary == current_summary);
   // Reproduce the measured eleven sender-local stale-summary opportunities,
   // independent of loss ordinals. DB inventories are genuinely equal/current.
   const std::array<NodeId, 11> ids{6,9,15,16,17,18,19,20,21,23,12};
@@ -851,7 +969,8 @@ static void observation_replay(bool mismatch) {
     CHECK(frame_link(1,22,508,fid,p,ds)); input(address(id),1,address(22),ds.front()); a.tick();
   }
   fixture::clock_ms += 6001;
-  uint64_t jobs = 0, records = 0, physical = 0, bytes = 0;
+  uint64_t jobs = 0, requests = 0, physical = 0, bytes = 0;
+  std::vector<uint8_t> last_request;
   for (size_t j = 0; j < ids.size(); ++j) {
     auto &a = *w.nodes[ids[j]];
     auto &e = fixture::addressed_endpoints[{address(ids[j]), 10001}];
@@ -873,32 +992,26 @@ static void observation_replay(bool mismatch) {
     unsigned sent = repairs(a);
     for (unsigned t=0;t<12;++t) { fixture::clock_ms += 10; a.frames.clear(); a.tick(); sent += repairs(a); }
     if (sent) ++jobs;
-    records += sent;
-    for (auto &s : fixture::attempts) { ++physical; bytes += s.bytes.size(); }
-    if (mismatch) {
-      CHECK(sent == 46);
-      // Atomic original order: own LSA, all certs, then verified foreign LSAs.
-      // Find the addressed frames in the aggregate attempts (all MTU508 whole).
-      unsigned r=0;
-      for (auto &s : fixture::attempts) if (s.destination == address(22) && s.bytes.size()>17 &&
-          (s.bytes[8]==uint8_t(PacketType::CERT)||s.bytes[8]==uint8_t(PacketType::LSA))) {
-        CHECK(s.bytes[8] == uint8_t(r==0 || r>=24 ? PacketType::LSA : PacketType::CERT));
-        if(s.bytes[8]==uint8_t(PacketType::CERT)) {
-          Cert c; CHECK(decode_cert(s.bytes.data()+17,s.bytes.size()-17,c));
-          const auto *held=a.core().certs().find(c.node); CHECK(held && c==*held);
-        } else {
-          Lsa l; CHECK(decode_lsa(s.bytes.data()+17,s.bytes.size()-17,l));
-          const auto *held=l.node==a.core().id() ? &a.last_originated : a.core().lsas().find(l.node);
-          CHECK(held && l.version()==held->version() && l.signature==held->signature);
-        }
-        ++r;
-      }
-      CHECK(r == 46);
+    requests += sent;
+    unsigned on_wire = 0;
+    for (const auto &attempt : fixture::attempts) {
+      ++physical; bytes += attempt.bytes.size();
+      if (attempt.destination != address(22)) continue;
+      CHECK(mismatch && attempt.source == address(ids[j]) && attempt.port == 10001);
+      CHECK(attempt.result == ssize_t(attempt.bytes.size()));
+      check_initial_inventory_request(attempt.bytes, ids[j], 22);
+      last_request = attempt.bytes;
+      ++on_wire;
     }
+    if (sent != unsigned(mismatch) || on_wire != sent)
+      std::fprintf(stderr, "replay node=%u position=%u addressed=%u to_peer22=%u mismatch=%u\n",
+                   ids[j], ahead[j], sent, on_wire, mismatch);
+    CHECK(sent == unsigned(mismatch) && on_wire == sent);
   }
-  std::printf("eleven recorded queue positions4..13 mismatch=%u actual_equal_DB/current_boot/routes=1 repair_jobs=%llu repair_records=%llu physical_attempts=%llu bytes=%llu\n",
-    mismatch,(unsigned long long)jobs,(unsigned long long)records,(unsigned long long)physical,(unsigned long long)bytes);
-  if (!mismatch) CHECK(!jobs && !records);
+  CHECK(jobs == (mismatch ? ids.size() : 0) && requests == jobs);
+  if (mismatch) finish_equal_inventory(*w.nodes[ids.back()], *w.nodes[22], last_request);
+  std::printf("eleven recorded queue positions4..13 mismatch=%u actual_equal_DB/current_boot/routes=1 inventory_starts=%llu initial_requests=%llu physical_attempts=%llu bytes=%llu\n",
+    mismatch,(unsigned long long)jobs,(unsigned long long)requests,(unsigned long long)physical,(unsigned long long)bytes);
 }
 int main(int argc, char **argv) {
   CHECK(argc == 2);

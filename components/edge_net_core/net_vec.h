@@ -13,6 +13,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -32,11 +33,21 @@ class VecBase {
   // Room for at least `need` elements; nullptr `relocate` means memcpy. Doubles
   // from one element, as std::vector does: most of the mesh's lists hold one
   // or two entries, and a larger first block is heap a tight ESP32 lacks.
-  __attribute__((noinline)) void grow(size_t need, size_t element, Relocate relocate) {
-    size_t capacity = capacity_ ? capacity_ * 2 : 1;
-    if (capacity < need) capacity = need;
-    void *grown = std::malloc(capacity * element);
-    if (!grown) std::abort();  // As std::vector's allocation failure without exceptions.
+  static size_t growth(size_t capacity, size_t need, size_t element) {
+    size_t maximum = size_t(std::numeric_limits<std::ptrdiff_t>::max()) / element;
+    return capacity <= maximum / 2 ? std::max(capacity * 2, need) : need;
+  }
+  static void *allocate(size_t capacity, size_t element) {
+    if (capacity > size_t(std::numeric_limits<std::ptrdiff_t>::max()) / element) return nullptr;
+    return std::malloc(capacity * element);
+  }
+  __attribute__((noinline)) bool try_grow(size_t capacity, size_t element, Relocate relocate) {
+    void *grown = allocate(capacity, element);
+    if (!grown) return false;
+    replace(grown, capacity, element, relocate);
+    return true;
+  }
+  __attribute__((noinline)) void replace(void *grown, size_t capacity, size_t element, Relocate relocate) {
     if (size_) {
       if (relocate) relocate(grown, data_, size_);
       else std::memcpy(grown, data_, size_ * element);
@@ -44,6 +55,9 @@ class VecBase {
     std::free(data_);
     data_ = grown;
     capacity_ = capacity;
+  }
+  void grow(size_t need, size_t element, Relocate relocate) {
+    if (!try_grow(growth(capacity_, need, element), element, relocate)) std::abort();
   }
   void swap_base(VecBase &other) {
     std::swap(data_, other.data_);
@@ -97,9 +111,9 @@ template<class T> class Vec : private VecBase {
   size_t capacity() const { return capacity_; }
   bool empty() const { return !size_; }
   iterator begin() { return data(); }
-  iterator end() { return data() + size_; }
+  iterator end() { return size_ ? data() + size_ : data(); }
   const_iterator begin() const { return data(); }
-  const_iterator end() const { return data() + size_; }
+  const_iterator end() const { return size_ ? data() + size_ : data(); }
   const_iterator cbegin() const { return begin(); }
   const_iterator cend() const { return end(); }
   T &operator[](size_t i) { return data()[i]; }
@@ -125,6 +139,31 @@ template<class T> class Vec : private VecBase {
   }
   void push_back(const T &value) { emplace_back(value); }
   void push_back(T &&value) { emplace_back(std::move(value)); }
+  // Checked operations require non-throwing element construction and relocation.
+  // Explicit reservations are exact so bounded decoders can account for capacity.
+  bool try_reserve(size_t count) {
+    static_assert(std::is_nothrow_move_constructible_v<T> || std::is_trivially_copyable_v<T>);
+    return count <= capacity_ || try_grow(count, sizeof(T), relocator());
+  }
+  template<class... Args> bool try_emplace_back(Args &&...args) {
+    static_assert(std::is_nothrow_constructible_v<T, Args...>);
+    static_assert(std::is_nothrow_move_constructible_v<T> || std::is_trivially_copyable_v<T>);
+    if (size_ == capacity_) {
+      if (size_ == std::numeric_limits<size_t>::max()) return false;
+      auto capacity = growth(capacity_, size_ + 1, sizeof(T));
+      auto *grown = static_cast<T *>(allocate(capacity, sizeof(T)));
+      if (!grown) return false;
+      // Construct before relocation so arguments can refer to existing elements.
+      new (grown + size_) T(std::forward<Args>(args)...);
+      replace(grown, capacity, sizeof(T), relocator());
+    } else {
+      new (end()) T(std::forward<Args>(args)...);
+    }
+    ++size_;
+    return true;
+  }
+  bool try_push_back(const T &value) { return try_emplace_back(value); }
+  bool try_push_back(T &&value) { return try_emplace_back(std::move(value)); }
   void pop_back() { data()[--size_].~T(); }
   void clear() {
     std::destroy(begin(), end());
@@ -139,6 +178,25 @@ template<class T> class Vec : private VecBase {
     reserve(count);
     while (size_ < count) { new (end()) T(value); ++size_; }
     while (size_ > count) pop_back();
+  }
+  bool try_resize(size_t count) {
+    static_assert(std::is_nothrow_default_constructible_v<T>);
+    if (!try_reserve(count)) return false;
+    while (size_ < count) { new (end()) T(); ++size_; }
+    while (size_ > count) pop_back();
+    return true;
+  }
+  bool try_resize(size_t count, const T &value) {
+    static_assert(std::is_nothrow_copy_constructible_v<T>);
+    if (count > capacity_) {
+      T copy(value);  // Preserve a fill value that aliases this vector.
+      if (!try_reserve(count)) return false;
+      while (size_ < count) { new (end()) T(copy); ++size_; }
+    } else {
+      while (size_ < count) { new (end()) T(value); ++size_; }
+      while (size_ > count) pop_back();
+    }
+    return true;
   }
 
   iterator erase(const_iterator position) { return erase(position, position + 1); }
@@ -168,6 +226,41 @@ template<class T> class Vec : private VecBase {
     clear();
     append(first, last);
   }
+  template<class It> bool try_assign(It first, It last) {
+    Vec next;
+    if (!next.try_append(first, last)) return false;
+    swap(next);
+    return true;
+  }
+  template<class It> bool try_append(It first, It last) {
+    static_assert(std::is_nothrow_constructible_v<T, decltype(*first)>);
+    static_assert(std::is_nothrow_move_constructible_v<T> || std::is_trivially_copyable_v<T>);
+    if (first == last) return true;
+    if constexpr (!std::is_base_of_v<std::forward_iterator_tag,
+                                     typename std::iterator_traits<It>::iterator_category>) {
+      Vec tail;
+      for (; first != last; ++first) if (!tail.try_emplace_back(*first)) return false;
+      if (tail.size() > std::numeric_limits<size_t>::max() - size_ || !try_reserve(size_ + tail.size()))
+        return false;
+      for (auto &value : tail) if (!try_emplace_back(std::move(value))) return false;
+    } else {
+      auto count = std::distance(first, last);
+      if (count < 0 || size_t(count) > std::numeric_limits<size_t>::max() - size_) return false;
+      size_t need = size_ + size_t(count);
+      if (need > capacity_) {
+        auto *grown = static_cast<T *>(allocate(need, sizeof(T)));
+        if (!grown) return false;
+        // Copy the range while its iterators still refer to the original storage.
+        auto *target = grown + size_;
+        for (; first != last; ++first, ++target) new (target) T(*first);
+        replace(grown, need, sizeof(T), relocator());
+        size_ = need;
+      } else {
+        for (; first != last; ++first) try_emplace_back(*first);
+      }
+    }
+    return true;
+  }
   void swap(Vec &other) { swap_base(other); }
 
   friend bool operator==(const Vec &a, const Vec &b) {
@@ -188,6 +281,7 @@ template<class T> class Vec : private VecBase {
   }
   static constexpr Relocate relocator() { return std::is_trivially_copyable_v<T> ? nullptr : &relocate; }
   template<class It> void append(It first, It last) {
+    if (first == last) return;
     if constexpr (std::is_base_of_v<std::forward_iterator_tag, typename std::iterator_traits<It>::iterator_category>)
       reserve(size_ + size_t(std::distance(first, last)));
     for (; first != last; ++first) emplace_back(*first);

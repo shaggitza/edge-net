@@ -154,9 +154,24 @@ def rules(*ids, executors=EXECUTORS):
     return controller.plan({i: BY_ID[i] for i in ids}, TOPICS, executors).rules
 
 
-def status(node, epoch, held=(), running=()):
-    return {'node': node, 'epoch': epoch,
-            'rules': [{'digest': r.digest.hex(), 'running': r.automation_id in running} for r in held]}
+def status(reg, node, epoch, held=(), running=(), retired=None):
+    """One node's full-status sample, shaped like the firmware's own report.
+
+    ``retired`` is Section 4d's durable retirement witness (``retired_epoch``):
+    the epoch below which this enrollment may never execute again. It is
+    deliberately independent of the RAM ``epoch``.
+
+    ``public_key`` and ``anchor`` are part of every real full-status report and
+    are the identity proof ``retired()`` requires before any floor counts.
+    """
+    record = next((r for r in reg.data['nodes'].values() if r['node'] == node), None)
+    sample = {'node': node, 'epoch': epoch,
+              'public_key': record['public_key'] if record else key(node),
+              'anchor': reg.anchor.public_key.hex(),
+              'rules': [{'digest': r.digest.hex(), 'running': r.automation_id in running} for r in held]}
+    if retired is not None:
+        sample['retired_epoch'] = retired
+    return sample
 
 
 def test_rules_move_to_the_mesh_only_once_a_node_holds_them():
@@ -164,12 +179,12 @@ def test_rules_move_to_the_mesh_only_once_a_node_holds_them():
     planned = rules('switch-on')
     assert reg.guards(['switch-on'], []) == {'switch-on': mesh.Guard(mesh.IN_HA)}
     assert reg.changed(planned)
-    bundle = run(reg.deploy(planned, [status(1, 7)]))
+    bundle = run(reg.deploy(planned, [status(reg, 1, 7)]))
     assert reg.data['epoch'] == 8  # Above anything a node reports (restored backup).
     assert saved.copies[-1]['bundle'] == bundle.hex() == reg.bundle().hex()
     assert not reg.changed(planned)
-    assert reg.guards(['switch-on'], [status(1, 7)])['switch-on'].state == mesh.PENDING
-    held = [status(1, 8, planned), status(2, 8, planned, running={'switch-on'})]
+    assert reg.guards(['switch-on'], [status(reg, 1, 7)])['switch-on'].state == mesh.PENDING
+    held = [status(reg, 1, 8, planned), status(reg, 2, 8, planned, running={'switch-on'})]
     assert reg.guards(['switch-on'], held)['switch-on'] == mesh.Guard(mesh.ON_DEVICE, executor=2)
 
 
@@ -180,17 +195,29 @@ def test_a_rule_returns_to_ha_only_after_every_candidate_dropped_it():
     old = reg.data['epoch']
     candidates = set(planned[0].candidates)
     run(reg.deploy([], []))
-    assert reg.data['leaving']['switch-on'] == {'candidates': sorted(candidates), 'epoch': old + 1}
+    # A01: an open rule snapshots every node that could have run the old
+    # version, so a later partition cannot hide a historic holder.
+    assert reg.data['leaving']['switch-on'] == {
+        'candidates': sorted(candidates), 'epoch': old + 1, 'holders': [1, 2, 3, 4]}
     # Node 4 looks offline: it might still run the rule in a partition.
-    partial = [status(n, old + 1) for n in (1, 2, 3)]
+    partial = [status(reg, n, old + 1) for n in (1, 2, 3)]
     guard = reg.guards(['switch-on'], partial)['switch-on']
     assert guard.state == mesh.PENDING and '4' in guard.reason
     run(reg.release(partial))
     assert 'switch-on' in reg.data['leaving']
-    everyone = [*partial, status(4, old + 1)]
+    # Every candidate caught up in RAM, but a RAM ``epoch`` alone is never a
+    # durable retirement witness (A01): the rule stays pending.
+    everyone = [*partial, status(reg, 4, old + 1)]
+    guard = reg.guards(['switch-on'], everyone)['switch-on']
+    assert guard.state == mesh.PENDING and '4' in guard.reason
     run(reg.release(everyone))
+    assert 'switch-on' in reg.data['leaving']
+    # Only the durable ``retired_epoch`` floor on every candidate releases it.
+    proof = [status(reg, n, old + 1, retired=old + 1) for n in (1, 2, 3, 4)]
+    assert reg.guards(['switch-on'], proof)['switch-on'].state == mesh.PENDING
+    run(reg.release(proof))
     assert reg.data['leaving'] == {}
-    assert reg.guards(['switch-on'], everyone)['switch-on'] == mesh.Guard(mesh.IN_HA)
+    assert reg.guards(['switch-on'], proof)['switch-on'] == mesh.Guard(mesh.IN_HA)
 
 
 def test_a_revoked_candidate_does_not_hold_a_rule_back():
@@ -198,9 +225,22 @@ def test_a_revoked_candidate_does_not_hold_a_rule_back():
     run(reg.deploy(rules('switch-on'), []))
     run(reg.deploy([], []))
     epoch = reg.data['epoch']
-    run(reg.revoke('d', clients))
-    statuses = [status(n, epoch) for n in (1, 2, 3)]
-    assert reg.guards(['switch-on'], statuses)['switch-on'].state == mesh.IN_HA
+    # A02: no delivery at all leaves the revoked node in the retirement
+    # barrier, since it may still run the rule in a partition.
+    assert run(reg.revoke('d', {})) == []
+    others = [status(reg, n, epoch, retired=epoch) for n in (1, 2, 3)]
+    run(reg.release(others))
+    assert 'switch-on' in reg.data['leaving']
+    guard = reg.guards(['switch-on'], others)['switch-on']
+    assert guard.state == mesh.PENDING and '4' in guard.reason
+    # The revoked node acknowledges its own revocation: it is fenced, so only
+    # the remaining candidates must durably retire it (A01 + A02).
+    assert run(reg.revoke('d', clients)) == [1, 2, 3]
+    assert reg.data['nodes']['d']['fenced']
+    assert reg.guards(['switch-on'], others)['switch-on'].state == mesh.PENDING
+    run(reg.release(others))
+    assert reg.data['leaving'] == {}
+    assert reg.guards(['switch-on'], others)['switch-on'] == mesh.Guard(mesh.IN_HA)
 
 
 def test_a_changed_rule_waits_for_the_old_version_to_leave():
@@ -214,16 +254,24 @@ def test_a_changed_rule_waits_for_the_old_version_to_leave():
     other = controller.plan({'switch-on': edited}, TOPICS, EXECUTORS).rules
     assert reg.changed(other)
     run(reg.deploy(other, []))
-    lagging = [status(1, first, rules('switch-on')), *(status(n, first + 1, other) for n in (2, 3, 4))]
+    # Node 1 still runs the old version: its durable floor is below the removal
+    # epoch, so the old version's holders are not released yet (A01).
+    lagging = [status(reg, 1, first, rules('switch-on'), retired=first),
+               *(status(reg, n, first + 1, other, retired=first + 1) for n in (2, 3, 4))]
     assert reg.guards(['switch-on'], lagging)['switch-on'].state == mesh.PENDING
-    caught_up = [status(n, first + 1, other) for n in (1, 2, 3, 4)]
+    run(reg.release(lagging))
+    assert 'switch-on' in reg.data['leaving']
+    caught_up = [status(reg, n, first + 1, other, retired=first + 1) for n in (1, 2, 3, 4)]
+    assert reg.guards(['switch-on'], caught_up)['switch-on'].state == mesh.PENDING
+    run(reg.release(caught_up))
+    assert 'switch-on' not in reg.data['leaving']
     assert reg.guards(['switch-on'], caught_up)['switch-on'].state == mesh.ON_DEVICE
     # A node that is switched off does not hold the new version back; it
     # still holds back a return to HA.
-    silent = [status(n, first + 1, other) for n in (2, 3, 4)]
+    silent = [status(reg, n, first + 1, other) for n in (2, 3, 4)]
     assert reg.guards(['switch-on'], silent)['switch-on'].state == mesh.ON_DEVICE
     run(reg.deploy([], silent))
-    assert reg.guards(['switch-on'], [status(n, first + 2) for n in (2, 3, 4)])['switch-on'].state == mesh.PENDING
+    assert reg.guards(['switch-on'], [status(reg, n, first + 2) for n in (2, 3, 4)])['switch-on'].state == mesh.PENDING
 
 
 def test_registry_schema_and_persistence():

@@ -79,7 +79,8 @@ jobs:
           enable-cache: true
 
       # ESPHome is the system under test here, not a test double: the T05 scope
-      # cases and the ESP8266 `mode: node` rejection groups must run against the
+      # cases, the ESP8266 `mode: node` rejection groups and every bundled
+      # example (with its `socket.consume_sockets` budget) must run against the
       # real schema. Installing it into a separate interpreter keeps the project
       # environment independent of the pinned firmware toolchain.
       - name: Install ESPHome for the schema tests
@@ -97,7 +98,7 @@ jobs:
       - name: Run ESPHome schema validation
         env:
           EDGE_NET_ESPHOME_PYTHON: ${{ github.workspace }}/.venv-fw/bin/python
-        run: uv run pytest -q tests/test_net_scope_schema.py
+        run: uv run pytest -q tests/test_net_scope_schema.py tests/test_examples_schema.py
 
   firmware-compile:
     name: Firmware compile (${{ matrix.example }})

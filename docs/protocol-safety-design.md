@@ -1,8 +1,31 @@
 # Phase 4 protocol safety design
 
-**Status and entry gate.** Proposed specification derived from the inspected development source. Begin only after recording the clean alpha revision, G0 and native HA E2E results and comparing the implementation entry points below. The reviewed checkout had no Git HEAD. Record a reproducible baseline before runtime work. The designs, memory envelopes and service quanta require qualification. No physical deployment, target heap measurement or power-cut result is claimed.
+**Status.** The Phase 4 (G1) changes in `v0.2.0-beta.1` have focused host/simulator
+ASan/UBSan coverage, including selective topology repair (R01/R06) and transport
+refusal handling. An earlier Phase 4 run passed live Docker Home Assistant
+2026.10.2 E2E with ESPHome Host nodes. The full G1 integration rerun still has its
+own gate. The [changelog](../CHANGELOG.md#020-beta1---2026-12-02) records
+implemented changes.
 
-Implement 4a–4g serially. For each slice first reproduce the unsafe outcome on the baseline, implement the named invariant, run focused sanitizer probes, `uv run pytest`, Ruff, native container E2E and affected firmware compiles. Independently review, fix and repeat before advancing. Record revision, commands, profiles and whether evidence is simulated, compiled or measured on an approved board. Use lab fixtures and preserve existing lab credentials and rules outside the demonstration set. Build with firmware-only source/cache mounts and no Docker socket or upload step.
+**Build coverage.** ESP32-IDF, ESP32-Arduino, ESP32-C3, ESP32-Zigbee, ESP8266 member
+and BK7231T are compile-only profiles. Host allocation probes measure the fixture's
+heap use. Target heap and timing require separate measurement.
+
+**Physical bench (G2).** Pending on at least four always-powered nodes and one member
+on owner-supplied hardware with reviewed profiles and verified serial/USB recovery.
+The bench covers power-cut flash endurance, RF timing, hardware clock drift and
+authenticated member-side CAPS negotiation. See [Limits](limits.md#what-is-verified-where).
+
+The sections below preserve the design and acceptance criteria. Proposed wire
+layouts, CAPS activation, record formats, sizing budgets and qualification steps
+describe design requirements. Use the [compatibility matrix](compatibility.md) for
+the current public contract.
+
+For each slice, reproduce the unsafe outcome on the baseline and run focused
+sanitizer probes, `uv run pytest`, Ruff, native container E2E and affected firmware
+compiles. Record the revision, commands, profiles and environment. Use lab fixtures
+and preserve lab credentials and rules outside the demonstration set. Build with
+firmware-only source/cache mounts and keep uploads outside the lab.
 
 HA signs desired rules. Every managed automation retains its `sensor.edge_guard_<id> == in_ha` condition through edits, retirement, restart and rollback. Every always-powered peer receives equivalent roles and open plans. Keep the existing mesh executor election, actuator dedupe and three-keeper election (steadiness, then ID, including current keeper stability treatment). Partition views may differ. Rejoining nodes retrieve verified rules from neighbours. Loss of contact leaves outstanding obligations pending. Execution across partitions has no exactly-once guarantee.
 

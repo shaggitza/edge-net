@@ -37,6 +37,8 @@ static const char *const TAG = "edge_net";
 bool random_bytes_for_net(uint8_t *out, size_t size) { return random_bytes(out, size); }
 
 namespace {
+constexpr uint64_t RECEIPT_TTL_MS = 60000;
+
 // Hash of the payload without the volatile spans, which change on every report.
 uint32_t fnv1a(const std::string &text, const Vec<std::pair<size_t, size_t>> &skip) {
   uint32_t hash = 2166136261u;
@@ -142,18 +144,22 @@ const SocketLink::Peer *SocketLink::fresh(const Map<uint8_t, Peer> &table, uint8
   return &found->second;
 }
 
-void SocketLink::transmit(const std::vector<uint8_t> &datagram, uint32_t address) {
+bool SocketLink::transmit(const std::vector<uint8_t> &datagram, uint32_t address) {
 #ifdef USE_ESP32
   // Unlike TCP, nothing bounds UDP: while the radio is busy (BLE scanning, retries)
   // each datagram holds a heap buffer in the Wi-Fi queue. Below this the node drops
   // its own traffic, which the mesh retransmits, instead of exhausting the heap.
-  if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < LOW_HEAP) return parent_->starved();
+  if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < LOW_HEAP) {
+    parent_->starved();
+    return false;
+  }
 #endif
   struct sockaddr_in to {};
   to.sin_family = AF_INET;
   to.sin_port = htons(port_);
   to.sin_addr.s_addr = address;
-  socket_->sendto(datagram.data(), datagram.size(), 0, reinterpret_cast<struct sockaddr *>(&to), sizeof(to));
+  ssize_t sent = socket_->sendto(datagram.data(), datagram.size(), 0, reinterpret_cast<struct sockaddr *>(&to), sizeof(to));
+  return sent == static_cast<ssize_t>(datagram.size());
 }
 
 bool SocketLink::send(const std::vector<uint8_t> &datagram, NodeId to) {
@@ -164,16 +170,15 @@ bool SocketLink::send(const std::vector<uint8_t> &datagram, NodeId to) {
   // re-ARPed on every send. That fed the 2026-10-25/27 storms. A lost broadcast is
   // repaired by sync, and a link survives `hold` / `hello` lost HELLOs.
   if (unicast_ && to != LINK_DISCOVERY && to != BROADCAST) {
-    if (auto *peer = fresh(peers_, to)) return transmit(datagram, peer->address), true;
+    if (auto *peer = fresh(peers_, to)) return transmit(datagram, peer->address);
   }
-  transmit(datagram, broadcast_address_);
-  return true;
+  return transmit(datagram, broadcast_address_);
 }
 
 void SocketLink::send_member(const std::vector<uint8_t> &frame, uint8_t member) {
   if (!socket_) return;
   auto *peer = unicast_ ? fresh(members_, member) : nullptr;
-  transmit(frame, peer ? peer->address : broadcast_address_);
+  (void) transmit(frame, peer ? peer->address : broadcast_address_);
 }
 
 bool SocketLink::receive_one() {
@@ -428,7 +433,7 @@ bool NetComponent::start_node() {
   node_->boot();
   if (replacing) rotate_management_session();
   management_usable_ = mesh_usable();
-  if (node_->fault()) ESP_LOGE(TAG, "Mesh node fault: %s", node_->fault_reason().c_str());
+  if (node_->fault()) ESP_LOGE(TAG, "Mesh node fault: %s", node_->fault_reason());
   for (auto &s : sources_) seed(s);
   for (auto &t : member_topics_) if (!t.value.empty()) node_->set_local(t.topic, t.value);
   return true;
@@ -677,10 +682,20 @@ void NetComponent::dump_config() {
 }
 
 void NetComponent::rotate_management_session() {
+  clear_staged();
   char session[17];
   std::snprintf(session, sizeof(session), "%08x%08x", unsigned(random_uint32()), unsigned(random_uint32()));
   session_ = session;
   management_report_pending_ = true;
+}
+void NetComponent::clear_staged() {
+  staged_.clear();
+  staged_.shrink_to_fit();
+  staged_size_ = 0;
+  staged_digest_ = {};
+  staged_client_[0] = 0;
+  staged_session_[0] = 0;
+  staged_at_ms_ = 0;
 }
 void NetComponent::observe_management_authority() {
   bool usable = mesh_usable();
@@ -694,7 +709,7 @@ void NetComponent::mesh_quiesced() {
 #ifdef USE_EDGE_NET_ZIGBEE
   if (zigbee_) zigbee_->quiesce();
 #endif
-  staged_.clear(); staged_size_ = 0; staged_digest_ = {};
+  clear_staged();
 }
 RxObservation NetComponent::take_rx_observation(uint8_t scope) {
   for (auto &l : links_) if (l.scope == scope) {
@@ -782,7 +797,11 @@ void NetComponent::command(uint8_t topic, const std::string &value) {
   }
 }
 
-void NetComponent::report(uint32_t request, const char *result) {
+void NetComponent::report(uint32_t request, const char *result, const JsonText *client)
+#ifdef __cpp_exceptions
+try
+#endif
+{
   last_report_ = millis();
   if (!status_) return;
 #ifdef USE_ESP32
@@ -790,6 +809,12 @@ void NetComponent::report(uint32_t request, const char *result) {
   // state, API message) need blocks of its size; skip it while the heap is too fragmented.
   if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 2 * report_size_ + 4096) {
     ++reports_skipped_;
+    if (request) {
+      compact_client_ = client;
+      acknowledge(request, "status_unavailable");
+      compact_client_ = nullptr;
+      publish_compact(compact_reply_);
+    }
     return;
   }
 #endif
@@ -802,12 +827,13 @@ void NetComponent::report(uint32_t request, const char *result) {
   // Additive firmware identity (net_types.h). The status is full and flat by
   // contract, so an older HA ignores both; no wire or ACK format changes.
   w.num("protocol_version", unsigned(PROTOCOL_VERSION)).str("component_version", COMPONENT_VERSION);
+  if (client) w.str("client_ack", client->data(), client->size());
   // "roam": this firmware resolves and announces roaming members (LSA hosted).
   w.num("node", node_ ? node_->id() : config_.node).boolean("roam", true);
   if (!node_) {
     w.str("fault", "configuration").end_object();
   } else {
-    w.str("fault", node_->fault() ? node_->fault_reason() : std::string());
+    w.str("fault", node_->fault() ? node_->fault_reason() : "");
     w.num("boot", node_->boot_count()).boolean("configured", node_->configured()).boolean("relay", node_->relay());
     // Willing to relay and execute (always powered); HA grants roles from it.
     w.boolean("willing", config_.relay_willing);
@@ -822,7 +848,7 @@ void NetComponent::report(uint32_t request, const char *result) {
     if (node_->credential_present()) w.str("anchor", hex(node_->anchor()));
     w.boolean("credential_present", node_->credential_present()).boolean("suspended", node_->suspended());
     w.boolean("reset_pending", node_->reset_pending()).num("observed_generation", node_->observed_generation());
-    w.num("retained_epoch", node_->retained_epoch());
+    w.num("retained_epoch", node_->retained_epoch()).num("retired_epoch", node_->retired_epoch());
     w.num("epoch", node_->epoch()).boolean("complete", node_->complete());
     w.num("missing", node_->missing_rules()).boolean("executing", node_->executing());
     w.num("staged", staged_.size());
@@ -934,56 +960,188 @@ void NetComponent::report(uint32_t request, const char *result) {
   management_report_pending_ = false;
 }
 
-// The bundle transfer's replies: one per 1 KB chunk, so not the whole status (the
-// periodic status follows on its own once the epoch changed).
-void NetComponent::acknowledge(uint32_t request, const char *result) {
-  if (!reply_) return;
-  std::string payload;
-  JsonWriter w(payload);
-  w.object().num("schema", 2).num("request", request).str("result", result).str("session", session_);
-  w.num("node", node_->id()).num("epoch", node_->epoch()).end_object();
-  reply_->publish_state(payload);
+#ifdef __cpp_exceptions
+catch (const std::bad_alloc &) {
+  ++reports_skipped_;
+  if (request) {
+    compact_client_ = client;
+    acknowledge(request, "status_unavailable");
+    compact_client_ = nullptr;
+    publish_compact(compact_reply_);
+  }
+}
+#endif
+
+namespace {
+// Only internal field names, result literals, generated sessions and validated
+// hex client IDs reach this writer.
+class CompactWriter {
+ public:
+  explicit CompactWriter(char (&out)[256]) : out_(out) { out_[0] = '{'; }
+  CompactWriter &num(const char *key, uint32_t value) {
+    return append("%s\"%s\":%lu", key, static_cast<unsigned long>(value));
+  }
+  CompactWriter &str(const char *key, const char *value) {
+    return append("%s\"%s\":\"%s\"", key, value);
+  }
+  void finish() {
+    if (used_ >= 255) { out_[0] = 0; return; }
+    out_[used_++] = '}';
+    out_[used_] = 0;
+  }
+ private:
+  template<typename T> CompactWriter &append(const char *format, const char *key, T value) {
+    if (used_ < 256) {
+      int n = std::snprintf(out_ + used_, 256 - used_, format, used_ == 1 ? "" : ",", key, value);
+      used_ += n < 0 ? 256 : size_t(n);
+    }
+    return *this;
+  }
+  char *out_;
+  size_t used_{1};
+};
 }
 
-void NetComponent::complete_mutation(uint32_t request, const std::string &context, const char *result, bool compact) {
-  observe_management_authority();
-  // An accepted mutation may commit yet invalidate its caller's context. M1
-  // checks negative results before session, so even a truthful negative matching
-  // reply would falsely imply definite refusal. Publish only current unbound
-  // status; the old caller is fenced by context observation or bounded timeout.
-  // Context is request-local: synchronous callbacks/nested requests cannot
-  // suppress an unrelated request ID or lend it another caller's incarnation.
-  if (context != session_) return report();
-  if (compact) return acknowledge(request, result);
-  report(request, result);
+void NetComponent::acknowledge(uint32_t request, const char *result) {
+  const char *session = session_.c_str();
+  char scoped_session[16 + 1 + 32 + 1];
+  if (compact_client_) {
+    // The reply sensor is broadcast. Opted-in clients get the recipient ID
+    // alongside the current management session in the six-field envelope.
+    std::snprintf(scoped_session, sizeof(scoped_session), "%s:%.*s",
+                  session, int(compact_client_->size()), compact_client_->data());
+    session = scoped_session;
+  }
+  CompactWriter w(compact_reply_);
+  w.num("schema", 2).num("request", request).str("result", result).str("session", session);
+  w.num("node", node_ ? node_->id() : config_.node).num("epoch", node_ ? node_->epoch() : 0).finish();
+}
+
+void NetComponent::publish_compact(const char *payload) {
+  if (!reply_ || !*payload) return;
+  // Publication may synchronously enter request() and reuse either buffer.
+  char buf[256];
+  std::strcpy(buf, payload);
+#ifdef __cpp_exceptions
+  try {
+#endif
+    reply_->publish_state(buf);
+#ifdef __cpp_exceptions
+  } catch (const std::bad_alloc &) {
+    ++reports_skipped_;  // A retained result remains available for replay.
+  }
+#endif
 }
 
 void NetComponent::request(const std::string &payload) {
   if (payload.size() > MAX_REQUEST || !node_) return;
   observe_management_authority();
   FlatJson root;
-  uint32_t request = 0, schema = 0, number = 0;
+  uint32_t request = 0, schema = 0;
   if (!root.parse(payload, MAX_REQUEST_FIELDS) || !root.number("request", request) || !request ||
       request > 2147483647)
     return;
+  const JsonText *reply_client = nullptr;
+  auto format = [&](const char *result) {
+    compact_client_ = reply_client;
+    acknowledge(request, result);
+    compact_client_ = nullptr;
+  };
+  auto control = [&](const char *result) {
+    format(result);
+    publish_compact(compact_reply_);
+  };
   auto *op_text = root.text("op");
-  if (!root.number("schema", schema) || schema != 2 || !op_text) return report(request, "invalid");
+  if (!root.number("schema", schema) || schema != 2 || !op_text) return control("invalid");
   const JsonText &op = *op_text;
-  if (op == "status") return report(request);
-  // Mutations are bound to this management/control-context incarnation. It
-  // changes on authority loss, explicit recovery/reset or actual Node rebuild,
-  // independently of ENI2 boot/mesh counters and native API authentication.
+  auto *client = root.text("client");
+  if (client && client->empty()) client = nullptr;
+  if (client && (client->size() != 32 ||
+      !std::all_of(client->data(), client->data() + 32, [](char c) { return nibble(c) >= 0; })))
+    return control("invalid");
+  bool client_ack = false;
+  if (root.boolean("client_ack", client_ack) && client_ack) {
+    if (!client) return control("invalid");
+    reply_client = client;
+  }
+  if (op == "status") return report(request, "ok", reply_client);
   auto *session = root.text("session");
-  if (!session || *session != session_) return report(request, "conflict");
-  const std::string context = session_;
+  if (!session || session->size() > 16) return control("conflict");
+
+  const auto current_time = now();
+  MutationReceipt *slot = nullptr;
+  MutationReceipt *available = nullptr;
+  for (auto &entry : receipts_) {
+    // Only completed receipts expire. Replaying a receipt never renews it.
+    if (entry.ack[0] && current_time - entry.completed_at >= RECEIPT_TTL_MS) entry = {};
+    const bool same_client = client ? *client == entry.client : !entry.client[0];
+    if (entry.request && *session == entry.session && same_client) {
+      if (op == "confirm") {
+        if (entry.request != request || !entry.ack[0]) return control("conflict");
+        entry = {};
+        return control("ok");
+      }
+      if (entry.request == request) {
+        auto digest = crypto_->sha256(reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+        if (digest != entry.digest) return control("conflict");
+        if (!entry.ack[0]) return control("busy");
+        return publish_compact(entry.ack);
+      }
+      if (client && request < entry.request) return control("conflict");
+      if (!entry.ack[0]) return control("busy");
+      slot = &entry;
+      break;
+    }
+    // Let a named client reuse its completed receipt after a session rotation.
+    // Continue scanning so an exact replay or confirmation takes precedence.
+    if (client && same_client && entry.ack[0] && session_ != entry.session)
+      slot = &entry;
+    // Fall back to an unused slot or a legacy caller's old-session receipt.
+    if (!entry.request || (!available && !entry.client[0] && entry.ack[0] && session_ != entry.session))
+      available = &entry;
+  }
+  if (*session != session_) return control("conflict");
+  if (op == "confirm") return control("ok");
+  if (!slot) slot = available;
+  if (!slot) return control("busy");
+  const MutationReceipt previous = *slot;
+  *slot = {};
+  slot->request = request;
+  std::memcpy(slot->session, session->data(), session->size());
+  if (client) std::memcpy(slot->client, client->data(), client->size());
+  slot->digest = crypto_->sha256(reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+
+  auto result = apply_mutation(root, op, client);
+  if (std::strcmp(result, "busy") == 0) {
+    // A staging refusal has no side effects on the request. Restore the prior
+    // receipt before publishing so even a synchronous retry can use this slot.
+    *slot = previous;
+    return control(result);
+  }
+  observe_management_authority();
+  const bool replaced_credentials = client && op == "credentials" && mesh_usable() &&
+                                    std::strcmp(result, "ok") == 0;
+  if (session_ != slot->session && op != "member" && !replaced_credentials) {
+    // An anonymous credential reset or loss of authority uses status to fence
+    // the old context because the caller cannot correlate a rotated ACK.
+    *slot = {};
+    return report();
+  }
+  format(result);
+  slot->completed_at = now();
+  std::strcpy(slot->ack, compact_reply_);
+  publish_compact(slot->ack);
+}
+
+const char *NetComponent::apply_mutation(const FlatJson &root, const JsonText &op, const JsonText *client) {
+  uint32_t number = 0;
   auto *anchor_hex = root.text("anchor"), *cert_hex = root.text("cert");
   if (op == "credentials" && anchor_hex && cert_hex) {
     std::vector<uint8_t> anchor, cert;
     if (!unhex(*anchor_hex, anchor, PUBLIC_KEY) || anchor.size() != PUBLIC_KEY || !unhex(*cert_hex, cert, CERT_SIZE))
-      return report(request, "invalid");
+      return "invalid";
     PublicKey key{};
     std::copy(anchor.begin(), anchor.end(), key.begin());
-    auto previous_session = session_;
     bool present = node_->credential_present(), usable = mesh_usable(), fault = node_->fault();
     Cert requested;
     bool reset = present && decode_cert(cert.data(), cert.size(), requested) &&
@@ -994,55 +1152,64 @@ void NetComponent::request(const std::string &payload) {
     // Active->pending/fault callbacks may already have fenced this transaction.
     bool new_context = present && !fault &&
         ((result == Install::OK && (!usable || reset)) || (result == Install::STORAGE_FAILED && reset));
-    if (new_context && session_ == previous_session) rotate_management_session();
+    if (new_context && *root.text("session") == session_) rotate_management_session();
     observe_management_authority();
-    return complete_mutation(request, context, install_name(result));
+    return install_name(result);
   }
   if (op == "cert" && cert_hex) {
     std::vector<uint8_t> cert;
-    if (!unhex(*cert_hex, cert, CERT_SIZE)) return report(request, "invalid");
+    if (!unhex(*cert_hex, cert, CERT_SIZE)) return "invalid";
     auto result = node_->install_cert(cert);
-    return complete_mutation(request, context, install_name(result));
+    return install_name(result);
   }
   // A rule bundle (signed catalog plus every rule) arrives in chunks and is
   // installed whole and persisted before it is acknowledged.
-  auto *sha256 = root.text("sha256");
-  if (op == "begin" && root.number("size", number) && sha256) {
-    std::vector<uint8_t> digest;
-    if (!number || number > MAX_BUNDLE || !unhex(*sha256, digest, 32) || digest.size() != 32)
-      return acknowledge(request, "invalid");
-    staged_.clear();
-    staged_.reserve(number);
-    staged_size_ = number;
-    std::copy(digest.begin(), digest.end(), staged_digest_.begin());
-    return complete_mutation(request, context, "ok", true);
-  }
-  auto *data = root.text("data");
-  if (op == "chunk" && root.number("offset", number) && data) {
-    std::vector<uint8_t> bytes;
-    if (!staged_size_ || number != staged_.size() || !unhex(*data, bytes, MAX_REQUEST_CHUNK) || bytes.empty() ||
-        staged_.size() + bytes.size() > staged_size_)
-      return acknowledge(request, "invalid");
-    staged_.insert(staged_.end(), bytes.begin(), bytes.end());
-    return complete_mutation(request, context, "ok", true);
-  }
-  if (op == "commit") {
+  if (op == "begin" || op == "chunk" || op == "commit") {
+    if (staged_size_ && now() - staged_at_ms_ >= RECEIPT_TTL_MS) clear_staged();
+    const bool same_client = client ? *client == staged_client_ : !staged_client_[0];
+    if (staged_size_ && (!same_client || session_ != staged_session_)) return "busy";
+    if (op == "begin") {
+      auto *sha256 = root.text("sha256");
+      std::vector<uint8_t> digest;
+      if (!root.number("size", number) || !number || number > MAX_BUNDLE ||
+          !sha256 || !unhex(*sha256, digest, 32) || digest.size() != 32)
+        return "invalid";
+      clear_staged();
+      staged_.reserve(number + 32);
+      staged_size_ = number;
+      std::copy(digest.begin(), digest.end(), staged_digest_.begin());
+      if (client) {
+        std::memcpy(staged_client_, client->data(), client->size());
+        staged_client_[client->size()] = 0;
+      }
+      std::memcpy(staged_session_, session_.c_str(), session_.size() + 1);
+      staged_at_ms_ = now();
+      return "ok";
+    }
+    if (op == "chunk") {
+      auto *data = root.text("data");
+      std::vector<uint8_t> bytes;
+      if (!staged_size_ || !root.number("offset", number) || number != staged_.size() ||
+          !data || !unhex(*data, bytes, MAX_REQUEST_CHUNK) || bytes.empty() ||
+          staged_.size() + bytes.size() > staged_size_)
+        return "invalid";
+      staged_.insert(staged_.end(), bytes.begin(), bytes.end());
+      staged_at_ms_ = now();
+      return "ok";
+    }
     if (!staged_size_ || staged_.size() != staged_size_ || crypto_->sha256(staged_.data(), staged_.size()) != staged_digest_)
-      return acknowledge(request, "incomplete");
-    auto result = node_->install_bundle(staged_);
-    staged_.clear(); staged_.shrink_to_fit(); staged_size_ = 0;
-    return complete_mutation(request, context, install_name(result), true);
+      return "incomplete";
+    auto result = node_->install_uploaded_bundle(staged_);
+    clear_staged();
+    return install_name(result);
   }
-  if (op == "member") {
-    auto result = member_request(root);
-    return complete_mutation(request, context, result);
-  }
+  if (op == "member") return member_request(root);
   bool value;
   if (op == "downgrade" && root.boolean("value", value)) {
     node_->set_downgraded(value);
-    return complete_mutation(request, context);
+    return "ok";
   }
-  report(request, "invalid");
+  return "invalid";
 }
 }  // namespace esphome::edge_net
 #endif  // USE_EDGE_NET_MEMBER

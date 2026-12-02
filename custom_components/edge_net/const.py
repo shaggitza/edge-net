@@ -14,5 +14,5 @@ PANEL_URL_PATH = "edge-mesh"
 STATIC_URL_PATH = "/edge_net_static"
 WS_PREFIX = "edge_net"
 NOTIFICATION_ID = "edge_rules_net"
-COMPONENT_VERSION = "0.1.0-alpha.1"
+COMPONENT_VERSION = "0.2.0-beta.1"
 PROTOCOL_VERSION = 3

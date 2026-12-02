@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace esphome::edge_net {
 constexpr uint8_t ROLE_RELAY = 1;     // HA permits this node to forward transit traffic.
@@ -81,9 +82,14 @@ class CertTable {
     else entries_[count_++] = cert;
     return Accept::NEW;
   }
+  // Enrollment appends and certificate replacement preserves the slot.
+  int slot(NodeId node) const {
+    for (size_t i = 0; i < count_; ++i) if (entries_[i].node == node) return int(i);
+    return -1;
+  }
   const Cert *find(NodeId node) const {
-    for (size_t i = 0; i < count_; ++i) if (entries_[i].node == node) return &entries_[i];
-    return nullptr;
+    auto index = slot(node);
+    return index < 0 ? nullptr : &entries_[index];
   }
   // Usable means present and not revoked.
   const Cert *usable(NodeId node) const {
@@ -95,8 +101,8 @@ class CertTable {
 
  private:
   Cert *find_mutable(NodeId node) {
-    for (size_t i = 0; i < count_; ++i) if (entries_[i].node == node) return &entries_[i];
-    return nullptr;
+    auto index = slot(node);
+    return index < 0 ? nullptr : &entries_[index];
   }
   std::array<Cert, MAX_NODES> entries_{};
   size_t count_{0};
@@ -307,7 +313,8 @@ inline bool decode_lsa(const uint8_t *data, size_t size, Lsa &lsa) {
   if (!r.raw(magic, 4) || std::memcmp(magic, "ENL1", 4)) return false;
   lsa = {};
   lsa.node = r.u8(); lsa.boot = r.u32(); lsa.counter = r.u32();
-  auto relay = r.u8(); auto count = r.u8();
+  auto relay = r.u8();
+  auto count = r.u8();
   if (relay & 0x80 || !count || count > MAX_SCOPES) return false;
   lsa.relay = relay & 1; lsa.steady = (relay >> 1) & MAX_STEADY; lsa.keeping = relay & 0x20;
   lsa.storeless = relay & 0x40;
@@ -355,66 +362,123 @@ class LsaDb {
   struct Entry { Lsa lsa; uint64_t received{0}; PublicKey verified_key{}; };
   static bool applicable(const Entry &entry, const CertTable &certs) {
     auto *cert = certs.usable(entry.lsa.node);
-    return cert && cert->key == entry.verified_key && (!entry.lsa.relay || cert->relay_allowed());
+    return cert && cert->key == entry.verified_key && roles_allow(entry.lsa, *cert);
   }
-  // Everything accept() decides without the signature: NEW means it still has
-  // to be verified. A SAME refresh keeps the stored one alive.
-  Accept precheck(const CertTable &certs, const Lsa &lsa, uint64_t now) {
+  // Call expire() before classifying. NEW still requires signature verification.
+  Accept classify(const CertTable &certs, const Lsa &lsa) const {
     auto *cert = certs.usable(lsa.node);
-    if (!cert || (lsa.relay && !cert->relay_allowed())) return Accept::INVALID;
-    // Certificate transition, even when the caller has not run expire yet.
-    // Drop only inapplicable old authority, never a valid current-key record
-    // on the strength of an unverified candidate.
-    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &e) {
-      return e.lsa.node == lsa.node && !applicable(e, certs);
-    }), entries_.end());
-    auto *existing = find_mutable(lsa.node);
-    if (existing) {
-      if (lsa.version() < existing->lsa.version()) return Accept::STALE;
-      if (lsa.version() == existing->lsa.version()) {
-        if (!lsa.same_content(existing->lsa) || lsa.signature != existing->lsa.signature) return Accept::CONFLICT;
-        existing->received = now;
-        return Accept::SAME;
-      }
-    } else if (entries_.size() == MAX_NODES) {
-      return Accept::FULL;
-    }
-    return Accept::NEW;
+    if (!cert || !lsa.boot || !roles_allow(lsa, *cert)) return Accept::INVALID;
+    auto *mark = watermark(lsa.node);
+    if (!mark) return marks_.size() == MAX_NODES ? Accept::FULL : Accept::NEW;
+    if (mark->key != cert->key || lsa.version() > mark->version) return Accept::NEW;
+    if (lsa.version() < mark->version || !mark->live) return Accept::STALE;
+    auto *entry = find_entry(lsa.node);
+    if (!roles_allow(entry->lsa, *cert)) return Accept::STALE;
+    return lsa.same_content(entry->lsa) && lsa.signature == entry->lsa.signature ? Accept::SAME : Accept::CONFLICT;
+  }
+  // The legacy receive path checks an origin between loop ticks. Apply the
+  // lifetime last supplied by expire() and report removals on the next sweep.
+  Accept precheck(const CertTable &certs, const Lsa &lsa, uint64_t now) {
+    if (auto *mark = watermark_mutable(lsa.node)) prune(*mark, certs.find(lsa.node), now);
+    return classify(certs, lsa);
   }
   // NEW means the caller (if a relay) must re-flood. SAME/STALE are not re-flooded.
   Accept accept(Crypto &crypto, const CertTable &certs, const Lsa &lsa, uint64_t now) {
     auto result = precheck(certs, lsa, now);
     if (result != Accept::NEW) return result;
     auto *cert = certs.usable(lsa.node);
-    auto *existing = find_mutable(lsa.node);
     std::vector<uint8_t> body;
-    if (!encode_lsa_body(lsa, body) || !crypto.verify(cert->key, body.data(), body.size(), lsa.signature))
+    if (!encode_lsa_body(lsa, body) || body.size() > MAX_PACKET - SIGNATURE ||
+        !crypto.verify(cert->key, body.data(), body.size(), lsa.signature))
       return Accept::INVALID;
-    if (existing) *existing = {lsa, now, cert->key};
+    auto *mark = watermark_mutable(lsa.node);
+    if (!mark) marks_.reserve(MAX_NODES);
+    auto *entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry &e) { return e.lsa.node == lsa.node; });
+    if (entry != entries_.end()) *entry = {lsa, now, cert->key};
     else entries_.push_back({lsa, now, cert->key});
+    Watermark accepted{cert->key, lsa.version(), now, lsa.node, true};
+    if (mark) *mark = accepted;
+    else marks_.push_back(accepted);
     return Accept::NEW;
   }
-  // Drop expired records and proofs no longer applicable to the current cert.
+  // Return true when routing must be recomputed, including removals during precheck.
   bool expire(const CertTable &certs, uint64_t now, uint64_t lifetime) {
-    auto before = entries_.size();
-    entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &e) {
-      return now > e.received + lifetime || !applicable(e, certs);
-    }), entries_.end());
-    return entries_.size() != before;
+    lifetime_ = lifetime;
+    for (auto &mark : marks_) prune(mark, certs.find(mark.node), now);
+    return std::exchange(bodies_removed_, false);
   }
   const Lsa *find(NodeId node) const {
-    for (auto &e : entries_) if (e.lsa.node == node) return &e.lsa;
-    return nullptr;
+    auto *entry = find_entry(node);
+    return entry ? &entry->lsa : nullptr;
   }
   const Vec<Entry> &entries() const { return entries_; }
-  void clear() { entries_.clear(); }
+  uint32_t verified_boot(NodeId node) const {
+    auto *mark = watermark(node);
+    return mark ? uint32_t(mark->version >> 32) : 0;
+  }
+  void withdraw_bodies() {
+    bodies_removed_ |= !entries_.empty();
+    entries_.clear();
+    for (auto &mark : marks_) mark.live = false;
+  }
+  // Only call for a key change authorized by the current trust domain.
+  void on_key_replaced(NodeId node, const PublicKey &new_key) {
+    if (auto *mark = watermark_mutable(node); mark && mark->key != new_key) replace_key(*mark, new_key);
+  }
+  void clear() {
+    withdraw_bodies();
+    marks_.clear();
+  }
 
  private:
-  Entry *find_mutable(NodeId node) {
-    for (auto &e : entries_) if (e.lsa.node == node) return &e;
+  struct Watermark {
+    PublicKey key;  // Use the entire verifying key as the fingerprint.
+    uint64_t version;
+    uint64_t accepted_at;
+    NodeId node;
+    bool live;
+  };
+  static bool roles_allow(const Lsa &lsa, const Cert &cert) {
+    return (!lsa.relay || cert.relay_allowed()) && (lsa.hosted.empty() || (cert.roles & ROLE_GATEWAY));
+  }
+  const Entry *find_entry(NodeId node) const {
+    for (const auto &entry : entries_) if (entry.lsa.node == node) return &entry;
     return nullptr;
   }
+  const Watermark *watermark(NodeId node) const {
+    for (const auto &mark : marks_) if (mark.node == node) return &mark;
+    return nullptr;
+  }
+  Watermark *watermark_mutable(NodeId node) {
+    for (auto &mark : marks_) if (mark.node == node) return &mark;
+    return nullptr;
+  }
+  void drop_body(Watermark &mark, const Entry *entry) {
+    entries_.erase(entry);
+    mark.live = false;
+    bodies_removed_ = true;
+  }
+  void replace_key(Watermark &mark, const PublicKey &key) {
+    if (mark.live) drop_body(mark, find_entry(mark.node));
+    mark = {key, 0, 0, mark.node, false};
+  }
+  void prune(Watermark &mark, const Cert *cert, uint64_t now) {
+    if (cert && cert->key != mark.key) {
+      replace_key(mark, cert->key);
+    } else if (mark.live) {
+      auto *entry = find_entry(mark.node);
+      auto elapsed = now - mark.accepted_at;
+      // Some direct callers supply wrapping millisecond samples; firmware
+      // extends them to 64 bits. Preserve long intervals on the extended clock.
+      if (now < mark.accepted_at && mark.accepted_at <= UINT32_MAX) elapsed = uint32_t(elapsed);
+      if (!cert || cert->revoked() || !roles_allow(entry->lsa, *cert) || (lifetime_ && elapsed >= *lifetime_))
+        drop_body(mark, entry);
+    }
+  }
   Vec<Entry> entries_;
+  Vec<Watermark> marks_;
+  std::optional<uint64_t> lifetime_;
+  bool bodies_removed_{false};
 };
 
 // ---------------------------------------------------------------- routing ---

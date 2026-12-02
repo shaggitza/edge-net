@@ -835,7 +835,7 @@ wheels = [
 
 [[package]]
 name = "edge-net"
-version = "0.1.0a1"
+version = "0.2.0b1"
 source = { virtual = "." }
 
 [package.dev-dependencies]

@@ -1,6 +1,7 @@
 """Portable integration tests for the Edge Rules to Edge Net handoff."""
 
 import importlib
+import importlib.util
 import re
 import shutil
 import subprocess
@@ -18,6 +19,20 @@ from test_net_transport import make_client as make_client
 ROOT = Path(__file__).resolve().parents[1]
 PANEL = ROOT / "custom_components/edge_net/frontend/edge-net-panel.js"
 PACKAGE = "custom_components.edge_net"
+
+
+def component_constants():
+    # The integration package's __init__ needs Home Assistant, so read its
+    # constants module straight from the file: status samples must carry the
+    # released identity instead of a pinned literal.
+    spec = importlib.util.spec_from_file_location(
+        "migration_edge_net_const", ROOT / "custom_components/edge_net/const.py")
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+COMPONENT_VERSION = component_constants().COMPONENT_VERSION
 
 
 class ConfigEntryState(StrEnum):
@@ -239,7 +254,7 @@ async def test_guard_registry_handoff_preserves_default_and_user_renamed_ids(mig
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("versions", [pytest.param({}, id="legacy"), pytest.param(
-    {"protocol_version": 3, "component_version": "0.1.0-alpha.1"}, id="versioned"
+    {"protocol_version": 3, "component_version": COMPONENT_VERSION}, id="versioned"
 )])
 async def test_full_status_accepts_additive_versions_and_legacy_frames(make_client, versions):
     client, api = await connected(make_client)

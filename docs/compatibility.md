@@ -1,15 +1,17 @@
 # Compatibility
 
-This page is the contract between the Home Assistant integration, the firmware package and
-the wire. If a version is not on this page, it is not tested.
+Phase 4 evidence includes host/simulator tests under ASan/UBSan and an earlier
+live Docker Home Assistant 2026.10.2 E2E pass with ESPHome Host nodes. The physical
+targets in the build matrix are compile-only. The complete G1 rerun and physical
+bench validation (G2) are pending. See [Limits](limits.md#what-is-verified-where).
 
 ## Version matrix
 
 | Dimension | Value |
 | --- | --- |
-| Release | `v0.1.0-alpha.1` (developer preview) |
+| Release | `v0.2.0-beta.1` (developer preview) |
 | Mesh wire version | **3** (`PROTOCOL_VERSION = 3`; sent as the packet's version byte) |
-| Component version | `COMPONENT_VERSION = "0.1.0-alpha.1"` (reported in the full status only) |
+| Component version | `COMPONENT_VERSION = "0.2.0-beta.1"` (reported in the full status only) |
 | Member version | **1** |
 | Bundle format | `ENU1` |
 | Catalog format | `ENM1` (also the member HKDF label) |
@@ -22,7 +24,7 @@ the wire. If a version is not on this page, it is not tested.
 | Sidebar panel | `/edge-mesh` (admin, canonical; no alias), static path `/edge_net_static` |
 | WebSocket namespace | `edge_net/*` |
 | ESPHome | **2026.9.x** (CI-tested) |
-| Home Assistant | **>= 2026.10.2** (pinned in `hacs.json`) |
+| Home Assistant | **>= 2026.10.2** minimum in `hacs.json`. Live Docker E2E uses **2026.10.2**. |
 | `aioesphomeapi` | `>= 46.2.0` (pinned requirement) |
 
 ### ESPHome
@@ -50,18 +52,23 @@ the wire. If a version is not on this page, it is not tested.
 
 | Situation | Behaviour |
 | --- | --- |
-| Node holds protocol 3 | Normal operation |
+| Node holds protocol 3 | Base packet framing matches. Phase 4 command, grant and handoff extensions require peers with matching support. |
 | Node holds protocol 2 (P-256 identity) | Refused; it keeps its boot counter and must be re-enrolled from scratch |
 | Node runs firmware with a 16-entry neighbour table | A mesh keeps 16 neighbours per link until **every** node reads the larger table |
 | Node runs firmware with 32 node slots | A mesh stays at 32 nodes until **every** node runs 40-slot firmware. The older 32-slot node refuses a longer HELLO/LSA list, so the larger limit only becomes usable once no such node is enrolled. |
-| Catalog epoch older than the node's | Refused |
+| Catalog epoch below the node's durable `retired_epoch` or older than its active epoch | Refused |
 | Catalog epoch newer | Fetched from a neighbour; the node pulls the catalog, then the missing rules |
 | Rule bytes do not hash to the catalog digest | Dropped |
-| Management JSON schema other than 2 | Not expected; fields are additive within schema 2 |
+| Management JSON schema 2 | Full status and compact mutation ACKs remain schema 2. Updated clients support 128-bit client correlation. |
 
 Upgrade order matters: update Home Assistant first, then nodes, then rely on the larger
 limits. Raising the node or neighbour limits before every node supports them is rejected by
 the older peers, not silently tolerated.
+
+The outer protocol byte alone establishes no Phase 4 compatibility. The
+`v0.2.0-beta.1` test results apply to the tested peer set. Authenticated
+member-side CAPS negotiation and mixed-revision activation need qualification
+before a physical rollout.
 
 ## Platform matrix
 
@@ -72,13 +79,16 @@ the older peers, not silently tolerated.
 | ESP32, ESP-IDF | node | yes | no | **never run** |
 | ESP32, Arduino | node | yes | no | **never run** |
 | ESP32-C3 | node | yes | no | **never run** |
+| ESP32-Zigbee | gateway node | yes | no | **never run** |
 | BK7231T (LibreTiny) | node | yes | no | **never run** |
 | RTL87xx / LN882x | node | schema-accepted | no | **never run, unvalidated** (10-entry ARP table) |
 | ESP8266 1 MB | **member only** | yes | no | **never run** |
 | ESP8266 `mode: node` | — | **rejected at validation** | — | — |
 
-"Compiles" means the example YAML builds and links. It does not mean the mesh fits: check
-the firmware size report for your board before planning a deployment.
+"Compiles" means the example YAML builds and links. G2 requires at least four
+always-powered nodes and a member on owner-supplied hardware to qualify runtime
+memory, power-cut flash endurance, RF timing, hardware clock drift and member-side
+CAPS negotiation. The ESP32-Zigbee build covers the Zigbee2MQTT gateway profile.
 
 ## Feature availability by platform
 

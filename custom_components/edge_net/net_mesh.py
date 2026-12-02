@@ -53,6 +53,9 @@ from . import net_controller as controller
 from . import net_model as net
 
 _LOGGER = logging.getLogger(__name__)
+# Bound at import: member entry timers run on the process monotonic clock and
+# never read the wall clock, so NTP/WAN loss cannot move a member (N01).
+_MONOTONIC = time.monotonic
 SCHEMA = 3  # 3: Ed25519 anchor (protocol 3). Earlier registries are replaced.
 MAX_MEMBERS = 255
 MEMBER_TOPICS = 8  # MAX_MEMBER_TOPICS in net_member.h.
@@ -83,6 +86,21 @@ def default_data():
             'rules': {}, 'leaving': {}, 'nodes': {}, 'members': {}, 'modes': {}}
 
 
+async def wait_owned(task):
+    """Wait for an owned task to finish before propagating caller cancellation."""
+    cancelled = False
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 class MeshRegistry:
     def __init__(self, data, save):
         if data and data.get('schema') == 2:
@@ -104,13 +122,13 @@ class MeshRegistry:
         self._save = save
         self.lock = asyncio.Lock()
 
-    async def save(self):
+    async def save(self, data=None):
         if type(self) is _PrivateModeRegistry:
             try:
                 return await self._mode_owner.wait_job(self._mode_job)
             except self._commit_error:
                 raise controller.NetError('Private mode commit unconfirmed') from None
-        await self._save(self.data)
+        await self._save(self.data if data is None else data)
 
     @staticmethod
     def private_modes(owner):
@@ -148,10 +166,25 @@ class MeshRegistry:
         """Nodes allowed to execute rules: the always-powered ones."""
         return sorted(r['node'] for r in self.nodes().values() if r['willing'])
 
+    def barrier(self):
+        """Nodes that may still hold or run a rule: enrolled nodes, plus revoked
+        ones until they acknowledge their own revocation (Section 4d A02).
+
+        A revoked node that only heard about its revocation through a peer (or
+        heard nothing) may still run a rule in a partition, so it keeps its
+        obligations until it reports the fence itself."""
+        return {r['node'] for r in self.data['nodes'].values()
+                if not r['revoked'] or not r.get('fenced')}
+
     def holders(self, candidates):
-        """Enrolled nodes that may hold a rule: its candidates, or for an open
-        rule (no candidates: the mesh picks) every always-powered node."""
-        return self.live(candidates) if candidates else self.executors()
+        """Nodes that may hold a rule: its candidates, or for an open rule (no
+        candidates: the mesh picks) every always-powered node. Revoked nodes
+        stay eligible until they themselves acknowledge revocation."""
+        possible = self.barrier()
+        if candidates:
+            return [node for node in candidates if node in possible]
+        return sorted(r['node'] for r in self.data['nodes'].values()
+                      if r['willing'] and r['node'] in possible)
 
     def gateways(self):
         return {r['node'] for r in self.nodes().values() if r['roles'] & net.ROLE_GATEWAY}
@@ -196,7 +229,8 @@ class MeshRegistry:
                 if len(self.data['nodes']) >= net.MAX_NODES:
                     raise controller.NetError(f'{name}: mesh full ({net.MAX_NODES} nodes)')
                 record = {'node': self.free_id(), 'name': name, 'public_key': status['public_key'],
-                          'roles': 0, 'generation': 0, 'revoked': False, 'revocation': None}
+                          'roles': 0, 'generation': 0, 'revoked': False, 'revocation': None,
+                          'fenced': False}
                 self.data['nodes'][mac] = record
             table = topic_table(topics)
             moved = record.get('topics') != table or record.get('roam') != bool(status.get('roam'))
@@ -262,20 +296,87 @@ class MeshRegistry:
         """MACs whose certificate no longer matches the roles they should hold."""
         return [mac for mac, r in self.nodes().items() if self.roles_of(r) != r['roles']]
 
+    def status_matches(self, record, status):
+        return (status.get('node') == record['node']
+                and status.get('public_key') == record['public_key']
+                and status.get('anchor') == self.anchor.public_key.hex())
+
+    def revoked_location(self, mac, status):
+        """Find the pinned revocation, including one archived after replacement."""
+        key = status.get('public_key')
+        for location, record in self.data['nodes'].items():
+            if (record['revoked'] and record['public_key'] == key
+                    and location in (mac, f"{mac}#{record['node']}")):
+                return location
+        return None
+
+    async def _save_node(self, mac, record):
+        """Publish the node record only after the registry write succeeds."""
+        async def commit():
+            await self.save({**self.data, 'nodes': {**self.data['nodes'], mac: record}})
+            self.data['nodes'][mac] = record
+
+        await wait_owned(asyncio.create_task(commit()))
+
+    async def confirm_revocation_status(self, mac, status):
+        """Confirm an authenticated self-revocation report while holding lock."""
+        record = self.data['nodes'].get(mac)
+        generation = status.get('observed_generation', 0)
+        if (record is None or not record['revoked'] or status.get('revoked') is not True
+                or status.get('public_key') != record['public_key']
+                or status.get('anchor') != self.anchor.public_key.hex()
+                or type(generation) is not int or generation < record['generation']):
+            return False
+        if not record.get('fenced'):
+            await self._save_node(mac, {**record, 'fenced': True})
+        return True
+
+    async def deliver_revocation(self, mac, client):
+        """Retry an existing revocation on its target's connection."""
+        async with self.lock:
+            await self._deliver_revocation(mac, client)
+
+    async def _deliver_revocation(self, mac, client):
+        record = self.data['nodes'].get(mac)
+        status = getattr(client, 'status', None)
+        if (record is None or not record['revoked'] or record.get('fenced')
+                or not status or status.get('public_key') != record['public_key']):
+            return
+        if await self.confirm_revocation_status(mac, status):
+            return
+        try:
+            await client.install_cert(bytes.fromhex(record['revocation']))
+        except controller.NetError:
+            pass
+        else:
+            # Only the target's own ACK attests that it applied the fence.
+            if self.status_matches(record, status):
+                await self._save_node(mac, {**record, 'fenced': True})
+                return
+        # Applying a self-revocation can rotate the management session.
+        if status := getattr(client, 'status', None):
+            await self.confirm_revocation_status(mac, status)
+
     async def revoke(self, mac, clients):
-        """Exclude a node network-wide; idempotent (the same revocation is re-sent)."""
+        """Exclude a node network-wide; idempotent (the same revocation is re-sent).
+
+        Section 4d A02: only the revoked node's own acknowledgement fences it.
+        A peer-only delivery, or no delivery at all, leaves it in the retirement
+        barrier, so a rule it could still run never returns to HA on peer ACKs.
+        """
         async with self.lock:
             record = self.data['nodes'].get(mac)
             if record is None:
                 raise controller.NetError('Unknown node')
             if not record['revoked']:
-                record['generation'] += 1
-                record['revoked'] = True
-                record['revocation'] = net.encode_cert(self.anchor, record['node'],
-                                                       bytes.fromhex(record['public_key']),
-                                                       net.ROLE_REVOKED, record['generation']).hex()
-                await self.save()
+                generation = record['generation'] + 1
+                cert = net.encode_cert(self.anchor, record['node'], bytes.fromhex(record['public_key']),
+                                       net.ROLE_REVOKED, generation)
+                record = dict(record, generation=generation, revoked=True, fenced=False, revocation=cert.hex())
+                await self._save_node(mac, record)
             cert = bytes.fromhex(record['revocation'])
+            if target := clients.get(mac):
+                await self._deliver_revocation(mac, target)
             delivered = []
             for other, client in sorted(clients.items()):
                 if other == mac or other not in self.nodes():
@@ -315,16 +416,19 @@ class MeshRegistry:
                 return number
         raise controller.NetError('No free mesh member ID')
 
-    def pick_entry(self, current, online, tried=()):
+    def pick_entry(self, current, online, tried=(), fenced=()):
         """A member keeps its entry while that stays an enrolled, always-powered
         node (online or not); otherwise the online one serving the fewest
-        members, among those not tried yet."""
+        members, among those not tried yet and without a pending delete fence.
+
+        A host whose previous delete is unresolved cannot accept a new
+        generation, so it never blocks failover to a healthy host (A03b)."""
         nodes = {r['node']: r for r in self.nodes().values()}
-        if current in nodes and nodes[current]['willing'] and current not in tried:
+        if current in nodes and nodes[current]['willing'] and current not in tried and current not in fenced:
             return current
         load = Counter(r['entry'] for r in self.members().values())
-        candidates = [n for n in online if n in nodes and nodes[n]['willing'] and n not in tried and
-                      load[n] - (n == current) < ENTRY_MEMBERS]
+        candidates = [n for n in online if n in nodes and nodes[n]['willing'] and n not in tried
+                      and n not in fenced and load[n] - (n == current) < ENTRY_MEMBERS]
         return min(candidates, key=lambda n: (load[n], n)) if candidates else None
 
     def member_topics(self, mac, record, status, lookup):
@@ -338,6 +442,126 @@ class MeshRegistry:
             result.append({'key': entity, 'commandable': bool(topic.get('commandable'))})
         return result
 
+    async def _save_members(self, updates):
+        """Persist the staged records before making them visible under the registry lock."""
+        if not updates:
+            return
+
+        async def commit():
+            members = self.data['members']
+            await self.save({**self.data, 'members': {**members, **updates}})
+            for mac, record in updates.items():
+                # Keep existing registry views current only after the save succeeds.
+                self.data['members'].setdefault(mac, {}).update(record)
+
+        await wait_owned(asyncio.create_task(commit()))
+
+    async def _migrate_member_journals(self):
+        legacy = {mac: r for mac, r in self.data['members'].items() if 'host_journal' not in r}
+        if not legacy:
+            return
+        updates = {}
+        nodes = {r['node']: r['public_key'] for r in self.data['nodes'].values()}
+        for mac, record in legacy.items():
+            prior = set(record['retire'])
+            known = prior | set(record.get('hosts', ()))
+            if record['entry']:
+                known.add(record['entry'])
+            # Old HA saved roaming hosts after RPC and could discard previously
+            # used hosts. The current enrollment list is only a lower bound.
+            issued = bool(record['generation'] or known)
+            candidates = known | (nodes.keys() if issued else set())
+            journal = {str(node): {'public_key': nodes.get(node),
+                                   'generation': record['generation'] if node in known else 0,
+                                   'deleting': node in prior}
+                       for node in sorted(candidates)}
+            updates[mac] = dict(record, host_journal=journal, legacy_obligation=issued,
+                                retire=sorted(candidates if record['revoked'] else prior))
+        await self._save_members(updates)
+
+    def member_host_matches(self, client, node, public_key):
+        status = client.status
+        return bool(
+            public_key and status and getattr(client, 'protocol_compatible', True)
+            and status.get('mode') != 'member'
+            and (status.get('configured') is True or status.get('credential_present') is True)
+            and status.get('node') == node and status.get('public_key') == public_key
+            and status.get('anchor') == self.anchor.public_key.hex()
+        )
+
+    async def _mutate_member_host(self, host, node, public_key, member, generation, key, topics, address=0):
+        if not self.member_host_matches(host, node, public_key) or (generation and not host.status.get('configured')):
+            raise controller.NetError(f'Mesh host {node}: enrollment identity changed')
+        if checked := getattr(host, 'install_member_checked', None):
+            return await checked(self.anchor.public_key.hex(), node, public_key,
+                                 member, generation, key, topics, address)
+        return await host.install_member(member, generation, key, topics, address)
+
+    def _active_member_host_key(self, node, host):
+        enrollment = next((r for r in self.nodes().values() if r['node'] == node), None)
+        if (enrollment is None or not self.member_host_matches(host, node, enrollment['public_key'])
+                or not host.status.get('configured')):
+            raise controller.NetError(f'Mesh host {node}: enrollment identity changed')
+        return enrollment['public_key']
+
+    def _member_install_journal(self, record, node, public_key):
+        journal = record['host_journal']
+        previous = journal.get(str(node), {})
+        if previous.get('deleting') or (previous and previous['public_key'] != public_key):
+            raise controller.NetError(f'Mesh host {node}: prior member retirement is unresolved')
+        intent = {'public_key': public_key, 'generation': record['generation']}
+        return {**journal, str(node): intent}
+
+    async def _send_member_grant(self, record, node, host, public_key, topics, address):
+        await self._mutate_member_host(host, node, public_key, record['member'],
+                                       record['generation'], bytes.fromhex(record['key']), topics, address)
+
+    async def _drop_member_host(self, mac, record, node, host):
+        journal = record['host_journal']
+        intent = journal.get(str(node), {})
+        if not self.member_host_matches(host, node, intent.get('public_key')):
+            return False
+        prior_delete = bool(intent.get('deleting'))
+        if not record['revoked'] and not prior_delete:
+            # An unordered delete of unknown outcome must fence a later install
+            # on this host even if HA restarts or the preferred entry changes.
+            intent = dict(intent, deleting=True)
+            await self._save_members({mac: dict(record, host_journal={**journal, str(node): intent})})
+            journal = record['host_journal']
+        try:
+            reply = await self._mutate_member_host(host, node, intent['public_key'],
+                                                   record['member'], 0, None, [])
+        except controller.NetError:
+            return False
+        if not self.member_host_matches(host, node, intent['public_key']):
+            return False
+        if reply is not None and reply.get('result') != 'ok':
+            # Legacy duplicate means only absent in the host's loaded snapshot.
+            # It carries no ordered deletion receipt and can describe no write.
+            return False
+        # A reply confirms this write. A prior unordered delete can still
+        # fence a subsequent install until there is evidence its session drained.
+        proof = dict(intent, deleting=prior_delete, retired=True)
+        await self._save_members({mac: dict(record, retire=sorted(set(record['retire']) - {node}),
+                                            host_journal={**journal, str(node): proof})})
+        return True
+
+    async def _drain_member_retirements(self, online, members):
+        delivered = []
+        for mac, record in members:
+            if not record['revoked']:
+                continue
+            for node in record['retire']:
+                if (host := online.get(node)) is not None and await self._drop_member_host(mac, record, node, host):
+                    delivered.append(node)
+        return delivered
+
+    async def drain_member_retirements(self, online):
+        """Drain revoked members for authenticated hosts, independent of active members."""
+        async with self.lock:
+            await self._migrate_member_journals()
+            await self._drain_member_retirements(online, self.data['members'].items())
+
     async def enroll_member(self, mac, name, client, online, lookup, now=None):
         """Enrol a member and keep its entry and itself in step (idempotent).
 
@@ -349,16 +573,23 @@ class MeshRegistry:
             if not getattr(client, 'protocol_compatible', True):
                 version = getattr(client, 'protocol_version', None)
                 raise controller.NetError(f'{name}: unsupported protocol version {version}')
+            await self._migrate_member_journals()
             status = client.status
+            if not status:
+                raise controller.NetError(f'{name}: no full member status')
             record = self.data['members'].get(mac)
             if record is not None and record['revoked']:
                 raise controller.NetError(f'{name}: revoked')
-            before = dict(record) if record else None
-            if record is None:
+            before = record
+            if record is not None:
+                record = dict(record)
+            else:
                 record = {'member': self.free_member_id(), 'name': name, 'generation': 0, 'key': '', 'entry': None,
-                          'topics': [], 'synced': False, 'retire': [], 'tried': [], 'since': 0, 'proven': 0, 'revoked': False}
-                self.data['members'][mac] = record
-            now = time.time() if now is None else now
+                          'topics': [], 'synced': False, 'retire': [], 'tried': [], 'since': 0, 'proven': 0,
+                          'revoked': False, 'host_journal': {}}
+            now = _MONOTONIC() if now is None else now
+            if record['since'] > now:
+                record['since'] = now  # The host monotonic clock restarted.
             current = (status.get('member'), status.get('entry'), status.get('generation')) == (
                 record['member'], record['entry'], record['generation'])
             seen = self.linked_at.setdefault(mac, now)
@@ -374,13 +605,21 @@ class MeshRegistry:
                     PROVEN_TIMEOUT if proven else LINK_TIMEOUT):
                 # Never linked (or not for an hour): that entry does not hear it.
                 record['tried'] = sorted(set(record['tried']) | {record['entry']})
-            entry = self.pick_entry(record['entry'], online, record['tried'])
+            # A host with an unresolved delete must not be handed the member
+            # again: its fence drains before any new generation is possible.
+            fenced = {int(node) for node, intent in record['host_journal'].items()
+                      if intent.get('deleting')}
+            entry = self.pick_entry(record['entry'], online, record['tried'], fenced)
             if entry is None and record['tried']:
                 # Every candidate tried: start the round again with the others.
                 record['tried'] = [record['entry']] if record['entry'] else []
-                entry = self.pick_entry(record['entry'], online, record['tried']) or self.pick_entry(
-                    record['entry'], online)
+                entry = (self.pick_entry(record['entry'], online, record['tried'], fenced)
+                         or self.pick_entry(record['entry'], online, fenced=fenced))
             if entry is None:
+                if before is None:
+                    # Reserve an unassigned ID across reconciliation passes.
+                    # No key or host intent exists yet.
+                    self.data['members'][mac] = record
                 raise controller.NetError(f'{name}: no always-powered mesh node online to be its entry')
             topics = self.member_topics(mac, record, status, lookup)
             # Member firmware that can roam reports `via` (its session's entry).
@@ -395,76 +634,97 @@ class MeshRegistry:
             if topics != record['topics']:
                 record.update(topics=topics, synced=False)
             record['name'] = name
-            if record != before:
-                await self.save()  # Before either side can use the key.
             entry_client = online.get(entry)
-            if entry_client is None:
+            if entry_client is None or not entry_client.status:
+                if record != before:
+                    await self._save_members({mac: record})
                 raise controller.NetError(f'{name}: its entry node {entry} is offline')
-            served = {m['member']: m for m in entry_client.status.get('members', ())}
-            held = served.get(record['member'])
-            if (not record['synced'] or not held or held['generation'] != record['generation'] or
-                    held.get('address', 0) != address):
-                await entry_client.install_member(record['member'], record['generation'],
-                                                  bytes.fromhex(record['key']), topics, address)
-                record['synced'] = True
-                await self.save()
+            public_key = self._active_member_host_key(entry, entry_client)
+            held = next((m for m in entry_client.status.get('members', ()) if m['member'] == record['member']), None)
+            install = (not record['synced'] or not held or held['generation'] != record['generation']
+                       or held.get('address', 0) != address or entry in record['retire']
+                       or str(entry) not in record['host_journal'])
+            if install:
+                record['host_journal'] = self._member_install_journal(record, entry, public_key)
+            if record != before:
+                await self._save_members({mac: record})
+            record = self.data['members'][mac]
+            if install:
+                await self._send_member_grant(record, entry, entry_client, public_key, topics, address)
+                changes = {'synced': True, 'retire': sorted(set(record['retire']) - {entry})}
+                if address:
+                    changes['hosts'] = sorted(set(record.get('hosts', ())) | {entry})
+                await self._save_members({mac: dict(record, **changes)})
             if address:
-                await self.host_member(record, topics, online)
+                await self._host_member(mac, record, topics, online)
             if (status.get('member'), status.get('entry'), status.get('generation'), bool(status.get('roam'))) != (
                     record['member'], entry, record['generation'], bool(address)):
                 await client.enrol_member(record['member'], entry, record['generation'], bytes.fromhex(record['key']),
                                           roam=bool(address))
-                record['since'] = now
-                await self.save()
-            for old in list(record['retire']):
-                if old in online:
-                    with contextlib.suppress(controller.NetError):
-                        await online[old].install_member(record['member'], 0, None, [])
-                        record['retire'].remove(old)
-                        await self.save()
+                await self._save_members({mac: dict(record, since=now)})
+            desired = {record['entry']} | (set(self.executors()) if address else set())
+            for node in record['retire']:
+                if node not in desired and (host := online.get(node)) is not None:
+                    await self._drop_member_host(mac, record, node, host)
             return record['member']
 
     async def host_member(self, record, topics, online):
-        """A roaming member on every always-powered node, with its entry's
-        key and generation; a node that is no longer one drops it. Offline
-        nodes are caught up on a later pass."""
-        hosts = {r['node'] for r in self.nodes().values() if r['willing']}
-        record['retire'] = sorted(set(record['retire']) | (set(record.get('hosts', ())) - hosts))
-        for node in sorted(hosts):
+        """Refresh roaming hosts for an active, registry-owned record."""
+        async with self.lock:
+            mac = next((mac for mac, active in self.members().items() if active is record), None)
+            if mac is not None:
+                await self._migrate_member_journals()
+                await self._host_member(mac, record, topics, online)
+
+    async def _host_member(self, mac, record, topics, online):
+        hosts = set(self.executors())
+        installed = set(record.get('hosts', ()))
+        possible = {int(node) for node, intent in record['host_journal'].items()
+                    if intent['generation'] and not intent.get('retired')}
+        retire = set(record['retire']) | ((installed | possible) - hosts)
+        if retire != set(record['retire']) or installed - hosts:
+            await self._save_members({mac: dict(record, retire=sorted(retire), hosts=sorted(installed & hosts))})
+        for node in sorted(hosts - {record['entry']}):
             host = online.get(node)
-            if host is None:
+            if host is None or not host.status:
                 continue
-            held = {m['member']: m for m in host.status.get('members', ())}.get(record['member'])
-            if held and held['generation'] == record['generation'] and held.get('address', 0) == record['address'] \
-                    and node in record.get('hosts', ()):
+            held = next((m for m in host.status.get('members', ()) if m['member'] == record['member']), None)
+            if (held and held['generation'] == record['generation'] and held.get('address', 0) == record['address']
+                    and node in installed and node not in record['retire']):
                 continue
-            with contextlib.suppress(controller.NetError):
-                await host.install_member(record['member'], record['generation'], bytes.fromhex(record['key']),
-                                          topics, record['address'])
-                record['hosts'] = sorted(set(record.get('hosts', ())) | {node})
-                await self.save()
-        record['hosts'] = sorted(set(record.get('hosts', ())) & hosts)
+            try:
+                public_key = self._active_member_host_key(node, host)
+                journal = self._member_install_journal(record, node, public_key)
+            except controller.NetError:
+                continue
+            if journal != record['host_journal']:
+                await self._save_members({mac: dict(record, host_journal=journal)})
+            try:
+                await self._send_member_grant(record, node, host, public_key, topics, record['address'])
+            except controller.NetError:
+                continue
+            await self._save_members({mac: dict(record, hosts=sorted(set(record.get('hosts', ())) | {node}),
+                                                retire=sorted(set(record['retire']) - {node}))})
 
     async def revoke_member(self, mac, online):
-        """Drop a member from its entry; its key is never valid again."""
+        """Persist revocation and every possible host before sending deletions."""
         async with self.lock:
-            record = self.data['members'].get(mac)
-            if record is None:
+            if mac not in self.data['members']:
                 raise controller.NetError('Unknown member')
+            await self._migrate_member_journals()
+            record = self.data['members'][mac]
             if not record['revoked']:
-                record['revoked'] = True
-                record['retire'] = sorted(set(record['retire']) | ({record['entry']} if record['entry'] else set()) |
-                                          set(record.get('hosts', ())))
-                await self.save()
-            delivered = []
-            for old in list(record['retire']):
-                if old in online:
-                    with contextlib.suppress(controller.NetError):
-                        await online[old].install_member(record['member'], 0, None, [])
-                        record['retire'].remove(old)
-                        delivered.append(old)
-            await self.save()
-            return delivered
+                journal = dict(record['host_journal'])
+                possible = set(record['retire']) | set(record.get('hosts', ()))
+                if record['entry']:
+                    possible.add(record['entry'])
+                possible |= {int(node) for node, intent in journal.items() if not intent.get('retired')}
+                nodes = {r['node']: r['public_key'] for r in self.data['nodes'].values()}
+                for node in possible:
+                    journal.setdefault(str(node), {'public_key': nodes.get(node), 'generation': record['generation']})
+                await self._save_members({mac: dict(record, revoked=True, retire=sorted(possible),
+                                                    host_journal=journal)})
+            return await self._drain_member_retirements(online, [(mac, record)])
 
     # ------------------------------------------------------------- rules --
     def deployed(self):
@@ -512,10 +772,14 @@ class MeshRegistry:
             for automation_id, record in self.deployed().items():
                 if wanted.get(automation_id) != record['digest']:
                     # Every node that could run the old version must drop it first.
-                    # An open rule (no candidates) may sit on any always-powered node.
                     leaving = self.data['leaving'].setdefault(automation_id, {'candidates': record['candidates']})
-                    open_ = not leaving['candidates'] or not record['candidates']
-                    leaving['candidates'] = [] if open_ else sorted(set(leaving['candidates']) | set(record['candidates']))
+                    candidates = set(leaving['candidates']) | set(record['candidates'])
+                    if not leaving['candidates'] or not record['candidates']:
+                        # Preserve holders even if they later stop volunteering.
+                        holders = candidates | set(leaving.get('holders', ())) | set(self.executors()) | self.barrier()
+                        leaving.update(candidates=[], holders=sorted(holders))
+                    else:
+                        leaving['candidates'] = sorted(candidates)
                     leaving['epoch'] = epoch
             self.data.update(epoch=epoch, bundle=bundle.hex(), rules={
                 rule.automation_id: {'digest': rule.digest.hex(), 'candidates': list(rule.candidates)}
@@ -527,27 +791,69 @@ class MeshRegistry:
         return bytes.fromhex(self.data['bundle']) if self.data['bundle'] else None
 
     async def release(self, statuses):
-        """Forget leaving rules once every candidate that could hold them moved on."""
-        reported = self.reported(statuses)
-        done = [i for i, r in self.data['leaving'].items()
-                if all(reported.get(node, 0) >= r['epoch'] for node in self.holders(r['candidates']))]
-        if done:
-            for automation_id in done:
-                del self.data['leaving'][automation_id]
-            await self.save()
+        """Forget leaving rules once every possible holder durably retired them.
+
+        Section 4d requires each historic holder's durable ``retired_epoch``
+        floor, at or above the removal epoch. A node's RAM ``epoch`` is not a
+        substitute. The clear is copy-on-write: RAM keeps the obligation until
+        the durable write succeeds, so a failed save cannot release a rule (in
+        memory or after a restart) either.
+        """
+        floors = self.retired(statuses)
+        remaining = {automation_id: record for automation_id, record in self.data['leaving'].items()
+                     if not self.relinquished(record, floors)}
+        if len(remaining) == len(self.data['leaving']):
+            return
+        await self.save({**self.data, 'leaving': remaining})
+        self.data['leaving'] = remaining
+
+    def relinquished(self, leaving, floors):
+        """True when every node that could still hold the rule proved a durable
+        floor at or above its removal epoch (Section 4d)."""
+        return all(floors.get(node, -1) >= leaving['epoch']
+                   for node in self.leaving_holders(leaving))
+
+    def leaving_holders(self, leaving):
+        possible = self.barrier()
+        # For a legacy open record with no snapshot, use the whole barrier.
+        return sorted(possible.intersection(leaving.get('holders', leaving['candidates'] or possible)))
 
     def live(self, nodes):
         """The given nodes that are still enrolled (revoked ones cannot run anything)."""
         enrolled = set(self.by_id())
         return [n for n in nodes if n in enrolled]
 
+    def retired(self, statuses):
+        """Durable retirement floor per node; the RAM epoch is never a substitute.
+
+        The floor is only accepted from the enrolled identity itself: a status
+        that omits (or forges) ``public_key``/``anchor`` is never proof, even
+        for a direct caller of ``release()``/``guards()``.
+        """
+        records = {record['node']: record for record in self.data['nodes'].values()}
+        floors = {}
+        for status in statuses:
+            node, epoch = status.get('node'), status.get('retired_epoch')
+            if type(node) is not int or type(epoch) is not int or not 0 <= epoch <= net.MAX_EPOCH:
+                continue
+            record = records.get(node)
+            if record is None or not self.status_matches(record, status):
+                continue
+            floors[node] = epoch
+        return floors
+
     @staticmethod
     def reported(statuses):
         return {s['node']: s.get('epoch') or 0 for s in statuses if s.get('node')}
 
     def guards(self, automation_ids, statuses):
-        """The guard of every automation, from the latest node statuses."""
-        reported = self.reported(statuses)
+        """The guard of every automation, from the committed registry state.
+
+        An unresolved ``leaving`` record always yields pending, even when every
+        reported RAM epoch is newer and no node looks willing: only a durable
+        clear in ``release()`` may return an automation to HA (Section 4d).
+        """
+        floors = self.retired(statuses)
         held, running = {}, {}
         for status in statuses:
             for rule in status.get('rules', ()):
@@ -558,16 +864,12 @@ class MeshRegistry:
         for automation_id in automation_ids:
             record = self.deployed().get(automation_id)
             leaving = self.data['leaving'].get(automation_id)
-            # Back to HA: every node that could hold the old version must have
-            # moved on, silent ones included (they may run it in a partition).
-            # A new mesh version only waits for nodes seen lagging: a silent
-            # node takes the newer epoch from its neighbours when it rejoins.
-            waiting = [n for n in self.holders(leaving['candidates'])
-                       if reported.get(n, 0) < leaving['epoch'] and (record is None or n in reported)
-                       ] if leaving else []
-            if waiting:
-                nodes = ', '.join(map(str, waiting))
-                result[automation_id] = Guard(PENDING, f'waiting for node(s) {nodes} to drop the previous version')
+            if leaving is not None:
+                waiting = [n for n in self.leaving_holders(leaving)
+                           if floors.get(n, -1) < leaving['epoch']]
+                nodes = ', '.join(map(str, waiting)) or 'unconfirmed relinquishment'
+                result[automation_id] = Guard(
+                    PENDING, f'waiting for node(s) {nodes} to durably retire the previous version')
                 continue
             if record is None:
                 result[automation_id] = Guard(IN_HA)
@@ -614,9 +916,12 @@ class _PrivateModeRegistry(MeshRegistry):
     # Same actual MeshRegistry.set_mode -> MeshRegistry.save; all others refuse.
     nodes = by_id = free_id = roles_of = holders = gateways = check = refuse_operational
     enroll = remember_topics = topic_sources = sync_roles = stale_roles = revoke = refuse_operational
+    status_matches = revoked_location = confirm_revocation_status = deliver_revocation = refuse_operational
     revocations = members = entries = roaming = roaming_slots = free_member_id = refuse_operational
     pick_entry = member_topics = enroll_member = host_member = revoke_member = refuse_operational
+    member_host_matches = drain_member_retirements = refuse_operational
     changed = deploy = bundle = release = live = reported = guards = refuse_operational
+    leaving_holders = retired = refuse_operational
 
     def known_locations(self):
         facts = self._mode_owner.facts()

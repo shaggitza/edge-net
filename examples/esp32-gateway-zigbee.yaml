@@ -53,7 +53,7 @@ binary_sensor:
 
 # End users: replace the local source below with the published release:
 #   external_components:
-#     - {source: github://shaggitza/edge-net@v0.1.0-alpha.1, components: [edge_net, edge_net_core, edge_native_core]}
+#     - {source: github://shaggitza/edge-net@v0.2.0-beta.1, components: [edge_net, edge_net_core, edge_native_core]}
 external_components:
   - source:
       type: local

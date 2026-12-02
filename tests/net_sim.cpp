@@ -40,11 +40,15 @@ class MemoryStore : public Store {
   }
   bool write(const char *name, const std::vector<uint8_t> &data) override {
     if (fail_writes) return false;
+    // A flash partition too small for a rule bundle and a broken durable-floor
+    // slot are different faults: A01 fails closed only on the floor.
+    std::string record(name);
+    if ((fail_rules && record == "rules") || (fail_floor && record == "retired")) return false;
     records[name] = data;
     return true;
   }
   std::map<std::string, std::vector<uint8_t>> records;
-  bool fail_reads{false}, fail_writes{false};
+  bool fail_reads{false}, fail_writes{false}, fail_rules{false}, fail_floor{false};
 };
 
 struct Sim;
@@ -616,7 +620,9 @@ static void scenario_failover() {
   CHECK(sim.until([&] { return running(sim, 3, "switch-on") && lease_rules(sim, 1, 3) == 2; }, 30000));
   for (NodeId n : {1, 3, 4}) CHECK(elected(sim, n, "switch-on") == 3);
   sim.at(1).set_local(1, "off");
-  CHECK(sim.until([&] { return local(sim, 3, 1) == "off"; }, 30000));
+  sim.run(30000);
+  // Bulb B is elected, but its mixed rule stays unarmed without a grant from A.
+  CHECK(local(sim, 3, 1) == "on" && !armed(sim, 3, "switch-off"));
   // A revoked candidate is skipped too: with bulb A down, nobody is left.
   auto revoked = encode_cert(sim.sign_cert(3, ROLE_REVOKED, 2, sim.at(3).public_key()));
   CHECK(sim.at(1).install_cert(revoked) == Install::OK);
@@ -649,7 +655,9 @@ static void scenario_election() {
   sim.at(1).set_local(1, "off");
   sim.run(2000);
   sim.at(1).set_local(1, "on");
-  CHECK(sim.until([&] { return sim.nodes[2]->platform.commands.size() >= 2; }, 30000));
+  sim.run(30000);
+  // The failover executor cannot apply only the local half of the mixed rule.
+  CHECK(sim.nodes[2]->platform.commands.size() == 1 && !armed(sim, 2, "switch-on"));
   sim.nodes[4]->up = true;
   CHECK(sim.until([&] { return running(sim, 4, "switch-on") && !running(sim, 2, "switch-on"); }, 60000));
   for (NodeId n : {1, 2, 3, 4, 5}) CHECK(elected(sim, n, "switch-on") == 4);
@@ -665,8 +673,9 @@ static const Node::DesiredView *desired(Sim &sim, NodeId at, NodeId node, uint8_
 
 // STATE rules: what a rule commanded is the desired state, kept by the actuator
 // and the keeper. An actuator that missed a command converges when it is back,
-// a manual change at it is the newest write, and a rebooted keeper gets the
-// entries back. An ACTION rule's command is dropped after its deadline instead.
+// a manual change at it is the newest write, and a rebooted keeper leaves the
+// entry with the keepers the mesh elects. An ACTION rule's command is dropped
+// after its deadline instead.
 static void scenario_desired() {
   Sim sim;
   house(sim);
@@ -696,9 +705,20 @@ static void scenario_desired() {
   sim.at(3).set_local(1, "on");
   CHECK(sim.at(3).counters().desired_manual == 1);
   CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 1); return d && d->value == "on" && !d->pending; }, 30000));
-  // A rebooted keeper has the entry pushed back.
+  // Its reboot resets the uptime bucket, so the relay loses its keeper role:
+  // the entry stays with the keepers the mesh elects now, and the bulb keeps
+  // converging from them rather than from the rebooted memory.
   sim.reboot(4);
-  CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 1); return d && d->value == "on"; }, 90000));
+  CHECK(sim.until([&] {
+    if (sim.at(4).keeper()) return false;
+    auto keepers = sim.at(1).keepers();
+    if (keepers.size() != KEEPERS) return false;
+    for (auto k : keepers) {
+      auto *d = desired(sim, k, 3, 1);
+      if (!d || d->value != "on") return false;
+    }
+    return true;
+  }, 90000));
   CHECK(local(sim, 3, 1) == "on");
   // ACTION rules: a command not delivered within the deadline is dropped and
   // never becomes desired state.
@@ -779,12 +799,20 @@ static void scenario_kept() {
   CHECK(sim.at(3).counters().desired_manual == 1);
   CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 1); return d && is(d->value, "off") && !d->pending; }, 30000));
   CHECK(!desired(sim, 4, 3, 2) && !desired(sim, 4, 2, 1));
-  // The bulb reboots and its boot script turns it on; the mesh turns it off.
+  // The bulb reboots and its boot script turns it on. The keepers hold the
+  // owner's OFF record, but only the owner may dispatch a physical change from
+  // it: replica delivery restores nothing, so the boot state stays and no
+  // adapter command is issued.
   sim.reboot(3);
   sim.at(3).set_local(1, "on");
-  CHECK(sim.until([&] { return local(sim, 3, 1) == "off"; }, 90000));
-  CHECK(sim.at(3).counters().desired_reconciled > 0 && sim.at(3).counters().desired_manual == 0);
   CHECK(sim.until([&] { return sim.at(3).desired_synced(); }, 90000));
+  CHECK(local(sim, 3, 1) == "on");
+  {
+    auto *d = desired(sim, 4, 3, 1);
+    CHECK(d && is(d->value, "off"));  // The keeper still holds the owner's write.
+  }
+  CHECK(sim.nodes[3]->platform.commands.empty() && sim.at(3).counters().commands_applied == 0);
+  CHECK(sim.at(3).counters().desired_reconciled == 0 && sim.at(3).counters().desired_manual == 0);
   // Power switched back on at the wall: the bulb came up on, and that is a
   // write the keepers take, not a restored state for the mesh to override.
   // It first reports its restored state, then its boot script switches it on.
@@ -800,11 +828,17 @@ static void scenario_kept() {
   sim.at(3).set_local(1, "off");
   CHECK(sim.at(3).counters().desired_manual == 3);
   CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 1); return d && is(d->value, "off") && !d->pending; }, 30000));
-  // A crash afterwards still restores what the mesh holds.
+  // A crash afterwards is no more authoritative than the reboot above: the
+  // restored state stays, the keeper keeps the OFF write and nothing writes it.
   sim.reboot(3);
   sim.at(3).set_local(1, "on");
-  CHECK(sim.until([&] { return local(sim, 3, 1) == "off"; }, 90000));
   CHECK(sim.until([&] { return sim.at(3).desired_synced(); }, 90000));
+  CHECK(local(sim, 3, 1) == "on");
+  {
+    auto *d = desired(sim, 4, 3, 1);
+    CHECK(d && is(d->value, "off"));
+  }
+  CHECK(sim.nodes[3]->platform.commands.empty() && sim.at(3).counters().commands_applied == 0);
   // A rule change that does not touch the light keeps its entry.
   auto sw = sym("binary_sensor.wall_switch", 1, 1, ACCESS_READ);
   auto a = sym("light.bulb_a", 2, 1, ACCESS_COMMAND);
@@ -814,9 +848,15 @@ static void scenario_kept() {
   deploy(sim, 4, 1, {only_a});
   CHECK(sim.until([&] { return settled(sim, 1); }, 60000));
   CHECK(desired(sim, 4, 3, 1) && is(desired(sim, 4, 3, 1)->value, "off"));
-  // A rebooted keeper gets the kept entry back from the owner.
+  // Its reboot resets the uptime bucket, so the relay stops being a keeper: it
+  // is not refilled, and custody stays with the elected keepers.
   sim.reboot(4);
-  CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 1); return d && is(d->value, "off"); }, 90000));
+  sim.run(90000);
+  CHECK(!sim.at(4).keeper());
+  CHECK(!desired(sim, 4, 3, 1));
+  NodeId holder = 0;
+  for (auto k : sim.at(3).keepers()) if (k != 3) { holder = k; break; }
+  CHECK(holder && desired(sim, holder, 3, 1) && is(desired(sim, holder, 3, 1)->value, "off"));
   // One owner cannot fill a keeper's table.
   CHECK(sim.until([&] { return sim.at(5).desired_synced(); }, 90000));
   for (uint8_t i = 1; i <= MAX_KEPT_PER_NODE + 2; ++i) sim.at(5).set_local(i, "on");
@@ -872,19 +912,38 @@ static void scenario_renumber() {
     CHECK(!(topic == 2 && value.compare(0, 2, "on") == 0) && topic != 1);
   CHECK(local(sim, 3, 2) == "off" && local(sim, 3, 3) == "on");
   CHECK(sim.at(3).counters().desired_refused > 0);
-  // The stale entry at the RGB number is superseded by the bulb's own state.
-  CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 2); return d && is(d->value, "off"); }, 60000));
-  // Kept state works on the new layout: HA turns the white light off, the bulb
-  // reboots and its boot script turns it on, the mesh turns it off again.
+  // The stale entry at the RGB number carries the old white tag: the bulb
+  // refuses it and keeps its own state. After the sync gate, an explicit
+  // change is a real write and reaches the keeper with the new tag.
+  std::string stale;
+  {
+    auto *d = desired(sim, 4, 3, 2);
+    CHECK(d);
+    stale = d->value;
+  }
   CHECK(sim.until([&] { return sim.at(3).desired_synced(); }, 90000));
+  auto manual = sim.at(3).counters().desired_manual;
+  sim.at(3).set_local(2, "on");
+  CHECK(sim.at(3).counters().desired_manual == manual + 1);
+  CHECK(sim.until([&] {
+    auto *d = desired(sim, 4, 3, 2);
+    return d && d->value != stale && d->value.compare(0, 3, "on#") == 0 && !d->pending;
+  }, 60000));
+  // Kept state works on the new layout: HA turns the white light off. Its
+  // rebooted boot script turns it on, but a replica may not write the owner,
+  // so the white light stays on with the OFF write still held.
   sim.at(3).set_local(3, "off");
   CHECK(sim.until([&] { auto *d = desired(sim, 4, 3, 3); return d && is(d->value, "off") && !d->pending; }, 30000));
   sim.reboot(3);
   sim.at(3).set_local(2, "off");
   sim.at(3).set_local(3, "on");
-  CHECK(sim.until([&] { return local(sim, 3, 3) == "off"; }, 90000));
-  CHECK(local(sim, 3, 2) == "off");
-  for (auto &[topic, value] : sim.nodes[3]->platform.commands) CHECK(!(topic == 2 && value.compare(0, 2, "on") == 0));
+  CHECK(sim.until([&] { return sim.at(3).desired_synced(); }, 90000));
+  CHECK(local(sim, 3, 3) == "on" && local(sim, 3, 2) == "off");
+  CHECK(sim.nodes[3]->platform.commands.empty() && sim.at(3).counters().commands_applied == 0);
+  {
+    auto *d = desired(sim, 4, 3, 3);
+    CHECK(d && is(d->value, "off"));
+  }
   // The keepers still hold the old RGB entry at number 1, now a switch the bulb
   // does not keep: it is settled, not retried forever.
   quiet(sim, {1, 3, 4});
@@ -1061,8 +1120,9 @@ static void scenario_store_failure() {
     return true;
   };
   CHECK(sim.until([&] { return agreed(HOUSE_KEEPERS) && persisted(sim, 2).epoch == 1; }, KEEPER_SETTLE + 30000));
-  // Bulb A's store fills up; the next rule change cannot reach its flash.
-  sim.nodes[2]->store.fail_writes = true;
+  // Bulb A's rule partition is too small for the next bundle; its durable
+  // retirement-floor slot still works, so it only stops keeping.
+  sim.nodes[2]->store.fail_rules = true;
   auto rules = house_rules();
   rules.pop_back();
   deploy(sim, 1, 2, rules);
@@ -1074,11 +1134,12 @@ static void scenario_store_failure() {
   CHECK(agreed({1, 3, 4}));
   sim.at(1).set_local(1, "on");
   CHECK(sim.until([&] { return local(sim, 2, 1) == "on" && local(sim, 3, 1) == "on"; }, 30000));
-  // Total power cut, and no relaying node can write its rule store any more.
+  // Total power cut, and no relaying node can write its rule store any more
+  // (the tiny floor slot is still writable, so A01 does not quarantine them).
   // Nobody faults: the mesh re-forms and the switch still works from the rules
   // the old keepers had persisted.
   for (NodeId n : {1, 2, 3, 4, 5}) sim.reboot(n);
-  for (auto &[id, n] : sim.nodes) n->store.fail_writes = true;
+  for (auto &[id, n] : sim.nodes) n->store.fail_rules = true;
   for (NodeId n : {1, 2, 3, 5}) sim.at(n).set_local(1, "off");
   CHECK(sim.until([&] { return converged(sim) && replicated(sim, 2) && subscribed(sim); }, 120000));
   sim.run(KEEPER_SETTLE + 10000);
@@ -1086,6 +1147,29 @@ static void scenario_store_failure() {
   CHECK(sim.until([&] { return converged(sim); }, 30000));
   sim.at(1).set_local(1, "on");
   CHECK(sim.until([&] { return local(sim, 2, 1) == "on" && local(sim, 3, 1) == "on"; }, 30000));
+  // A01: a floor-save failure is not a rule-store failure. Every eligible
+  // executor must publish the durable retirement floor before it executes a
+  // newer catalog, so a node that cannot write it fails closed and stops
+  // acting instead of continuing on the old catalog.
+  {
+    Sim floor;
+    house(floor);
+    for (NodeId n : {1, 2, 3, 5}) floor.at(n).set_local(1, "off");
+    CHECK(floor.until([&] { return converged(floor); }, 30000));
+    deploy(floor, 4, 1, house_rules());
+    CHECK(floor.until([&] { return settled(floor, 1); }, 60000));
+    floor.nodes[2]->store.fail_floor = true;
+    auto rules = house_rules();
+    rules.pop_back();
+    deploy(floor, 1, 2, rules);
+    CHECK(floor.until([&] { return floor.at(2).fault(); }, 60000));
+    CHECK(floor.at(2).epoch() == 0 && !floor.at(2).executing());
+    // The healthy nodes still converge; the quarantined executor takes no part.
+    CHECK(floor.until([&] {
+      return floor.at(1).epoch() == 2 && floor.at(3).epoch() == 2 &&
+             floor.at(4).epoch() == 2 && floor.at(5).epoch() == 2 && floor.at(5).complete();
+    }, 120000));
+  }
   std::puts("PASS store_failure");
 }
 
@@ -1136,13 +1220,21 @@ static void scenario_rejoin_and_keeper() {
   CHECK(sim.until([&] { return sim.at(1).epoch() == 2 && sim.at(6).epoch() == 2; }, 30000));
   sim.reboot(3);
   CHECK(sim.at(3).epoch() == 1);
-  // While a neighbour advertises epoch 2 the keeper executes nothing.
-  CHECK(sim.until([&] {
-    CHECK(!sim.at(3).executing() || sim.at(3).epoch() == 2);
-    return sim.at(3).epoch() == 2 && sim.at(3).complete();
-  }, 30000));
-  CHECK(persisted(sim, 3).epoch == 2);
-  CHECK(sim.until([&] { return replicated(sim, 2); }, 30000));
+  // A rejoining keeper keeps executing its persisted epoch-1 catalog until a
+  // signed newer one is verified: an unsigned HELLO neither pauses it nor
+  // fences its rules (R04). The authenticated epoch-2 catalog then retires
+  // epoch 1 before execution, and the removed motion rule is gone.
+  CHECK(sim.until([&] { return sim.at(3).epoch() == 2 && sim.at(3).complete(); }, 30000));
+  CHECK(sim.at(3).retired_epoch() == 2);
+  CHECK(sim.at(3).rules().size() == 2);
+  // Elected keepers wait for KEEPER_SETTLE before writing a new flash bundle
+  // (D01); once settled, rejoined keeper 3 persists epoch 2 on flash.
+  CHECK(sim.until([&] { return replicated(sim, 2) && settled(sim, 2) && persisted(sim, 3).epoch == 2; }, 30000));
+  // Both surviving rules run again through the rejoined keeper.
+  sim.at(1).set_local(1, "off");
+  CHECK(sim.until([&] { return local(sim, 2, 1) == "off" && local(sim, 3, 1) == "off"; }, 30000));
+  sim.at(1).set_local(1, "on");
+  CHECK(sim.until([&] { return local(sim, 2, 1) == "on" && local(sim, 3, 1) == "on"; }, 30000));
   // Corrupt persisted rules fail closed.
   auto &record = sim.nodes[3]->store.records["rules"];
   record[record.size() / 2] ^= 0x55;
@@ -1233,17 +1325,23 @@ static void scenario_commands_and_reboot() {
   CHECK(sim.at(3).counters().commands_applied == applied);
   sim.at(1).set_local(1, "on");
   CHECK(sim.until([&] { return local(sim, 3, 1) == "on"; }, 30000));
-  // A change made while the executor is rebooting is delivered as a live
-  // transition once it is back and still runs the rule.
+  // A transition skipped while the executor is down must not replay as it rearms.
   sim.reboot(2);
   sim.at(1).set_local(1, "off");
-  CHECK(sim.until([&] { return local(sim, 3, 1) == "off" && local(sim, 2, 1) == "off"; }, 60000));
-  // The publisher reboots and has no value yet: its new key must still be
-  // accepted over the value the executor kept from its earlier boot.
+  CHECK(sim.until([&] { return armed(sim, 2, "switch-off"); }, 60000));
+  CHECK(sim.at(2).counters().rule_runs == 0 && local(sim, 3, 1) == "on");
+  // An empty KEY from a rebooted publisher supplies no STATE baseline.
   sim.reboot(1);
-  CHECK(sim.until([&] { return lease_rules(sim, 1, 2) == 2 && armed(sim, 2, "switch-on"); }, 60000));
+  CHECK(sim.until([&] {
+    auto inputs = sim.at(2).inputs();
+    return lease_rules(sim, 1, 2) == 2 && !inputs.empty() && inputs.front().keyed && !inputs.front().known;
+  }, 60000));
+  CHECK(!armed(sim, 2, "switch-on"));
+  sim.at(1).set_local(1, "off");
+  CHECK(sim.until([&] { return armed(sim, 2, "switch-on"); }, 30000));
+  auto commands = sim.nodes[3]->platform.commands.size();
   sim.at(1).set_local(1, "on");
-  CHECK(sim.until([&] { return local(sim, 3, 1) == "on"; }, 30000));
+  CHECK(sim.until([&] { return sim.nodes[3]->platform.commands.size() == commands + 1; }, 30000));
   std::puts("PASS commands_and_reboot");
 }
 
@@ -1549,14 +1647,18 @@ static void scenario_roaming() {
   deploy(sim, 2, 1, {rule("switch-on", "switch_on", {2}, {trig("press", "binary_sensor.wall_switch", "on")}, {sw, a, b}),
                      rule("switch-off", "switch_off", {2}, {trig("release", "binary_sensor.wall_switch", "off")},
                           {sw, a, b})});
-  CHECK(sim.until([&] { return settled(sim, 1) && lease_rules(sim, 4, 2) == 2; }, 30000));
+  CHECK(sim.until([&] {
+    return settled(sim, 1) && lease_rules(sim, 4, 2) == 2 && armed(sim, 2, "switch-on");
+  }, 30000));
   press("on");
   CHECK(sim.until([&] { return commanded(4, "on"); }, 10000));
   CHECK(!commanded(3, "on"));
 
   // Both announce while the member moves: the lowest ID wins everywhere.
   sim.at(3).set_hosted({{9, 2, 1}});
-  CHECK(sim.until([&] { return lease_rules(sim, 3, 2) == 2 && lease_rules(sim, 4, 2) == 0; }, 30000));
+  CHECK(sim.until([&] {
+    return lease_rules(sim, 3, 2) == 2 && lease_rules(sim, 4, 2) == 0 && armed(sim, 2, "switch-off");
+  }, 30000));
   press("off");
   CHECK(sim.until([&] { return commanded(3, "off"); }, 10000));
   CHECK(!commanded(4, "off"));
@@ -1564,18 +1666,20 @@ static void scenario_roaming() {
   // Entry 3 dies; the member re-handshakes with 4, which announces it.
   sim.nodes.at(3)->up = false;
   sim.at(4).set_hosted({{9, 2, 1}});
-  CHECK(sim.until([&] { return !find_route(sim.at(2).routes(), 3) && lease_rules(sim, 4, 2) == 2; }, 60000));
+  CHECK(sim.until([&] {
+    return !find_route(sim.at(2).routes(), 3) && lease_rules(sim, 4, 2) == 2 && armed(sim, 2, "switch-on");
+  }, 60000));
   sim.nodes.at(4)->platform.commands.clear();
   press("on");
   CHECK(sim.until([&] { return commanded(4, "on") && local(sim, 2, 1) == "on"; }, 10000));
 
-  // Nobody carries it: nothing is sent anywhere, and the rest of the rule still runs.
+  // Without a member binding the mixed rule cannot apply its local output either.
   sim.at(4).set_hosted({});
   sim.run(5000);
   sim.nodes.at(4)->platform.commands.clear();
   press("off");
-  CHECK(sim.until([&] { return local(sim, 2, 1) == "off"; }, 10000));
   sim.run(2000);
+  CHECK(local(sim, 2, 1) == "on" && !armed(sim, 2, "switch-off"));
   CHECK(sim.nodes.at(4)->platform.commands.empty());
   // Commands and member-originated triggers both survive the mapping change.
   scenario_member_triggers(true);
@@ -2065,18 +2169,30 @@ static void scenario_admission_authority() {
       invalid.signature[0] ^= 1;
       inject_signed_lsa(sim, 1, invalid); sim.clock += 160; sim.at(1).loop();
     } else if (mode == 8) {
-      // Candidate-only expiry: all self/adjacent evidence remains fresh. The
-      // stale candidate is still physically present until the NEXT loop GC.
+      // Candidate-only expiry: all self/adjacent evidence remains fresh while
+      // the candidate body is still physically present. Refresh every adjacent
+      // LSA first (strictly newer counters), then deliver the candidate HELLO
+      // exactly at its lifetime boundary, before the loop sweeps the database.
+      // The receive-time check must refuse the swap on the stale body itself;
+      // sweeping first would test garbage collection instead of admission.
       uint64_t received = 0;
       for (auto &e : sim.at(1).lsas().entries()) if (e.lsa.node == 18) received = e.received;
       CHECK(received);
-      sim.clock = received + sim.at(1).config().timing.lsa_lifetime;
+      const uint64_t boundary = received + sim.at(1).config().timing.lsa_lifetime;
+      sim.clock = boundary - 5000;  // Candidate still inside its lifetime.
       for (NodeId id = 2; id <= 17; ++id) {
-        admission_claim(sim, id);
-        inject_signed_lsa(sim, 1, signed_topology(sim, id, clique(id, 1, 17)));
+        inject_signed_lsa(sim, 1, signed_topology(sim, id, clique(id, 1, 17), 1, 2));
+        admission_claim(sim, id);  // Keep the unsigned adjacency table fresh too.
       }
-      sim.at(1).loop(); ++sim.clock;
+      for (unsigned t = 0; t < 4000; t += 10) { sim.clock += 10; sim.at(1).loop(); }
       CHECK(sim.at(1).lsas().find(18));
+      sim.clock = boundary;
+      auto before_sweep = sim.at(1).neighbours(IP);
+      admission_claim(sim);
+      CHECK(sim.at(1).neighbours(IP) == before_sweep);
+      CHECK(sim.at(1).lsas().find(18));  // Not collected before the HELLO.
+      sim.at(1).loop(); ++sim.clock;
+      CHECK(!sim.at(1).lsas().find(18));
     }
     auto stable = sim.at(1).neighbours(IP);
     admission_claim(sim);
@@ -2366,15 +2482,18 @@ static void scenario_sync_churn() {
   std::puts("PASS sync_churn");
 }
 
-// HELLO arrival order must not choose the recipient of the shared link sync
+// HELLO arrival order must not choose the recipient of the shared bootstrap
 // budget. These two stationary mismatches always arrive 2 then 3, and both
-// list us first (rank zero); neither may monopolise every six-second slot.
+// list us first (rank zero); neither may monopolise the rotating provisional
+// slot. R01 replaced the whole-database push with one receiver-driven
+// conversation, so an unknown neighbour gets one direct bootstrap request per
+// slot: no record body, no fragmentation, one recipient at a time.
 static void scenario_sync_fairness() {
   Sim sim;
   sim.add(1, {scope(IP, LinkType::IP, 508, 1)}, {});
   sim.air.clear();
   auto start = sim.clock;
-  auto interval = sim.at(1).config().timing.sync_interval;
+  auto interval = 2 * sim.at(1).config().timing.retry;  // Bootstrap retry cadence.
   uint64_t last_sync = 0;
   unsigned sync2 = 0, sync3 = 0;
   for (uint64_t elapsed = 0; elapsed <= 60000; elapsed += 10) {
@@ -2390,11 +2509,11 @@ static void scenario_sync_fairness() {
       CHECK(!recipient || recipient == d.to);  // At most one recipient per slot.
       recipient = d.to;
       CHECK(d.data.size() > 8 && !d.data[4]);  // No fragmentation at MTU 508.
-      CHECK(d.data[8] == uint8_t(PacketType::LSA) || d.data[8] == uint8_t(PacketType::CERT));
+      CHECK(d.data[8] == uint8_t(PacketType::BOOTSTRAP));
       ++packets;
     }
     if (recipient) {
-      CHECK(packets == 2);  // Our one verified LSA and certificate.
+      CHECK(packets == 1);  // One bootstrap request; the donor answers.
       CHECK(!last_sync || sim.clock - last_sync >= interval);
       last_sync = sim.clock;
       if (recipient == 2) ++sync2;
@@ -2411,8 +2530,10 @@ static void scenario_sync_fairness() {
 }
 
 // A high HELLO rank and a continuously nonempty verification queue must not
-// make a mismatch ineligible forever. Only the verified snapshot may be sent
-// at the hard deadline, never the newer LSAs still waiting for their checks.
+// make a mismatch ineligible forever. R01 makes the donor answer, so the
+// deadline request is one direct bootstrap control: it carries no record body,
+// and the newer LSAs still waiting for their checks never ride along. Its
+// retries stay on the bounded bootstrap cadence.
 static void scenario_sync_backlog() {
   Sim sim;
   auto ip = scope(IP, LinkType::IP, 508, 1);
@@ -2431,6 +2552,7 @@ static void scenario_sync_backlog() {
   auto start = sim.clock;
   auto deadline = 8 * sim.at(1).config().timing.sync_interval;
   uint64_t first_sync = 0;
+  uint64_t last = 0;
   unsigned syncs = 0;
   for (uint64_t elapsed = 0; elapsed <= 60000; elapsed += 10) {
     if (elapsed % 100 == 0) {
@@ -2460,20 +2582,20 @@ static void scenario_sync_backlog() {
       // A sync originates here (packet source at link byte 5 + packet byte 5);
       // ordinary forwarding of node 4/5's floods is not a sync budget slot.
       if (d.to != 2 || d.data.size() <= 10 || d.data[10] != 1) continue;
-      synced = true;
       constexpr size_t BODY_AT = 5 + PACKET_HEADER;
-      CHECK(d.data.size() > BODY_AT && !d.data[4]);
-      if (d.data[8] != uint8_t(PacketType::LSA)) continue;
-      Lsa lsa;
-      CHECK(decode_lsa(d.data.data() + BODY_AT, d.data.size() - BODY_AT, lsa));
-      auto *cert = sim.at(1).certs().usable(lsa.node);
-      std::vector<uint8_t> body;
-      CHECK(cert && encode_lsa_body(lsa, body) &&
-            sim.crypto.verify(cert->key, body.data(), body.size(), lsa.signature));
-      if (lsa.node != 1) {
-        auto *verified = sim.at(1).lsas().find(lsa.node);
-        CHECK(verified && verified->version() == lsa.version());
+      // Node 2 has no certificate here: the only progress is one direct
+      // bootstrap request for its own record, with no payload and no fragments.
+      CHECK(d.data[8] == uint8_t(PacketType::BOOTSTRAP) && !d.data[4]);
+      CHECK(d.data.size() == BODY_AT + 1 + 1 + 4 + 4 + 12);
+      CHECK(d.data[BODY_AT] == 0);  // Request, not a reply carrying record bytes.
+      CHECK(d.data[BODY_AT + 1] == 0);  // Kind CERT: its signed certificate first.
+      if (!last) {
+        Reader boots(d.data.data() + BODY_AT + 2, 8);
+        CHECK(boots.u32() == 1 && boots.u32() == 1);  // This boot, the HELLO's boot.
       }
+      CHECK(!last || sim.clock - last >= 2 * sim.at(1).config().timing.retry);
+      last = sim.clock;
+      synced = true;
     }
     if (synced) {
       if (!syncs++) first_sync = sim.clock - start;
@@ -2482,7 +2604,10 @@ static void scenario_sync_backlog() {
     sim.air.clear();
     sim.clock += 10;
   }
-  CHECK(syncs == 1 && sim.at(1).counters().lsas_superseded > 0);
+  // One rotating provisional slot, on its retry cadence, before and after the
+  // deadline; the backlog bounds supersession but never starves or fattens it.
+  CHECK(syncs >= 1 && syncs <= 1 + (sim.clock - start) / (2 * sim.at(1).config().timing.retry));
+  CHECK(sim.at(1).counters().lsas_superseded > 0);
   CHECK(sim.at(1).lsas().find(4) && sim.at(1).lsas().find(5));
   std::printf("  continuous verification backlog: first sync in %llums\n", (unsigned long long) first_sync);
   std::puts("PASS sync_backlog");
@@ -2585,8 +2710,8 @@ static void scenario_blackout(NodeId count) {
   Sim sim;
   auto ip = scope(IP, LinkType::IP, 508, 1);
   for (NodeId id = 1; id <= count; ++id) sim.add(id, {ip}, {topic(1, "light.bulb", true)});
+  const auto boot_at = sim.clock;
   CHECK(sim.until([&] { return converged(sim); }, 180000));
-  sim.run(60000);
   auto rate = [&](uint64_t ms, uint64_t &peak) {
     auto before = sim.sent_by_scope[IP];
     peak = 0;
@@ -2597,8 +2722,21 @@ static void scenario_blackout(NodeId count) {
     }
     return double(sim.sent_by_scope[IP] - before) * 1000 / double(ms);
   };
-  uint64_t steady_peak, back_peak, after_peak;
-  double steady = rate(60000, steady_peak);
+  // Nodes that booted together cross their power-of-two uptime buckets together
+  // and flood a synchronized LSA refresh. Measure a quiet minute after that
+  // burst has drained, and separately a bucket-aligned minute to compare the
+  // post-blackout minute on equal terms. The quiet window is the strict
+  // denominator: a bucket update must never be able to hide a regression.
+  auto elapsed = [&] { return sim.clock - boot_at; };
+  uint64_t next_bucket = 60000;
+  while (boot_at + next_bucket < sim.clock + 1000) next_bucket *= 2;
+  if (elapsed() < next_bucket + 30000) sim.run(boot_at + next_bucket + 30000 - sim.clock);
+  uint64_t quiet_peak = 0, aligned_peak = 0, back_peak = 0, after_peak = 0;
+  double quiet = rate(60000, quiet_peak);
+  uint64_t aligned_start = boot_at + 2 * next_bucket - 30000;
+  if (sim.clock < aligned_start) sim.run(aligned_start - sim.clock);
+  double aligned = rate(60000, aligned_peak);
+  const auto reboot_at = sim.clock;
   sim.loss[IP] = 0.1;
   for (NodeId id = 1; id <= count; ++id) sim.reboot(id);
   double back = rate(60000, back_peak);
@@ -2606,18 +2744,86 @@ static void scenario_blackout(NodeId count) {
   bool settled = sim.until([&] { return converged(sim); }, 300000);
   uint64_t converge_ms = sim.clock - start;
   sim.loss[IP] = 0;
+  // After the recovery minute, compare a minute that contains the same single
+  // uptime-bucket refresh the steady sample had.
+  uint64_t after_start = reboot_at + 120000 - 30000;
+  if (sim.clock < after_start) sim.run(after_start - sim.clock);
   double after = rate(60000, after_peak);
-  std::printf("%d nodes blackout: steady %.1f (peak %llu) back %.1f (peak %llu) converged %s +%llus after %.1f (peak %llu) datagrams/s\n",
-              count, steady, (unsigned long long) steady_peak, back, (unsigned long long) back_peak,
-              settled ? "yes" : "NO", (unsigned long long) (converge_ms / 1000), after, (unsigned long long) after_peak);
+  std::printf("%d nodes blackout: quiet %.1f (peak %llu) aligned %.1f (peak %llu) back %.1f (peak %llu) converged %s +%llus after %.1f (peak %llu) datagrams/s\n",
+              count, quiet, (unsigned long long) quiet_peak, aligned, (unsigned long long) aligned_peak,
+              back, (unsigned long long) back_peak, settled ? "yes" : "NO",
+              (unsigned long long) (converge_ms / 1000), after, (unsigned long long) after_peak);
   CHECK(settled);
-  // One-second peaks reach ~30 datagrams per node while every node resyncs; the
-  // sustained rate must stay bounded and return to steady state (no storm).
-  CHECK(back < 4 * steady && after < 1.5 * steady);
+  // Strict baseline and absolute caps, independent of any bucket alignment.
+  CHECK(quiet < uint64_t(count));
+  CHECK(quiet_peak <= uint64_t(count) * 3);
+  // One-second peaks reach ~30-40 datagrams per node while every node resyncs;
+  // the sustained rate must stay bounded (no storm).
+  CHECK(back < uint64_t(count) * 5);
+  CHECK(back_peak <= uint64_t(count) * 50);
+  CHECK(after < uint64_t(count) * 1.5);
+  // And the like-for-like bucket-aligned comparison: recovery and post-recovery
+  // rates must stay within the original 4x / 1.5x bounds.
+  CHECK(back < 4 * aligned && after < 1.5 * aligned);
   std::puts("PASS blackout");
 }
 
 // R2 maintained signed regressions; no private probe dependency.
+// One ordered SUB (grant version 1) from node 2 to node 1, carrying the rule
+// digest and the session hash bound to both enrollment keys and the anchor.
+// The publisher's receipt carries the grant token a CMD2 must present; the
+// fixture owns the executor identity, so it opens the same pairwise frame the
+// node did and reads the token. A missing pair key at the publisher drops the
+// first receipt, so the identical request is repeated until one is captured.
+static uint64_t subscribe_ordered(Sim &sim, const PrivateKey &seed, const RuleDigest &digest,
+                                  uint64_t revision) {
+  std::array<uint8_t, 3 * PUBLIC_KEY> context{};
+  auto field = std::copy(sim.anchor.begin(), sim.anchor.end(), context.begin());
+  auto executor_key = sim.at(2).public_key();
+  field = std::copy(executor_key.begin(), executor_key.end(), field);
+  auto publisher_key = sim.at(1).public_key();
+  std::copy(publisher_key.begin(), publisher_key.end(), field);
+  auto session = sim.crypto.sha256(context.data(), context.size());
+  std::vector<uint8_t> sub{uint8_t(Inner::SUB)};
+  Writer sw(sub);
+  sw.u32(1); sw.u8(1); sw.bytes(digest);
+  sw.u8(1);  // SUB_GRANT_VERSION
+  sw.u64(revision);
+  std::array<uint8_t, 16> nonce{};
+  CHECK(sim.crypto.random(nonce.data(), nonce.size()));
+  sw.bytes(nonce); sw.bytes(session);
+  // The pair key is derived on demand from node 2's signed certificate.
+  SymmetricKey shared{};
+  CHECK(sim.crypto.ecdh(seed, publisher_key, shared));
+  const uint8_t salt[] = {'e', 'd', 'g', 'e', '-', 'n', 'e', 't', ' ', 'p', 'a', 'i', 'r', ' ', 'v', '1'};
+  const uint8_t info[] = {'E', 'N', 'K', '1', 1, 2};
+  auto key = sim.crypto.hkdf(salt, sizeof(salt), shared.data(), shared.size(), info);
+  auto boot = sim.at(2).boot_count();
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    sim.air.clear();
+    inject_pair_request(sim, seed, boot, sub);
+    sim.at(1).loop();
+    for (auto &d : sim.air) {
+      if (d.from != 1 || d.to != 2 || d.data.size() < 37 + 17 || d.data[8] != uint8_t(PacketType::SECURE))
+        continue;
+      std::vector<uint8_t> aad{d.data[7], d.data[8], d.data[10], d.data[11],
+                               d.data[13], d.data[14], d.data[15], d.data[16]};
+      Writer aw(aad);
+      aw.u32(boot); aw.u32(sim.at(1).boot_count());
+      std::vector<uint8_t> plain(d.data.size() - 37);
+      if (!sim.crypto.open(key, d.data.data() + 25, aad.data(), aad.size(), d.data.data() + 37,
+                           plain.size(), plain.data()) || plain.empty() ||
+          plain[0] != uint8_t(Inner::SUB_ACK))
+        continue;
+      Reader r(plain.data() + 1, plain.size() - 1);
+      r.u32(); r.u8(); r.u8(); r.u32(); r.u64(); r.bytes<16>(); r.bytes<32>();
+      auto token = r.u64();
+      if (r.good()) return token;
+    }
+  }
+  CHECK(false);
+  return 0;
+}
 static void scenario_lease_role(bool explicit_leaf = false, bool renewal = false) {
   Sim sim; auto ip = scope(IP, LinkType::IP, 508, 1);
   sim.add(3, {ip}, {}); sim.add(2, {ip}, {});
@@ -2631,9 +2837,9 @@ static void scenario_lease_role(bool explicit_leaf = false, bool renewal = false
      sym("light.bulb_b", 1, 2, ACCESS_COMMAND)});
   deploy(sim, 1, 1, {r}); CHECK(sim.until([&] { return sim.at(1).complete() && sim.at(2).complete(); }, 30000));
   auto raw = Sim::encode_rule(r); auto digest = rule_digest(sim.crypto, raw.data(), raw.size());
-  std::vector<uint8_t> sub{uint8_t(Inner::SUB)}; Writer sw(sub); sw.u32(1); sw.u8(1); sw.bytes(digest);
   sim.run(2000); auto seed = identity_seed(sim, 2);
-  inject_pair_request(sim, seed, 1, sub); CHECK(lease_rules(sim, 1, 2) == 1);
+  auto token = subscribe_ordered(sim, seed, digest, 1000000);
+  CHECK(token && lease_rules(sim, 1, 2) == 1);
   auto rotations = sim.at(1).counters().key_rotations;
   sim.at(1).set_local(3, "on"); CHECK(sim.at(1).pending_events() > 0);
   CHECK(sim.at(1).install_cert(encode_cert(sim.sign_cert(2, renewal ? ROLE_RELAY : 0, 2,
@@ -2643,12 +2849,17 @@ static void scenario_lease_role(bool explicit_leaf = false, bool renewal = false
   if (!allowed) CHECK(sim.at(1).pending_events() == 0 && sim.at(1).subscribers(3).empty());
   sim.air.clear(); sim.clock += 200; sim.at(1).loop(); sim.air.clear();
   auto before = sim.at(1).counters().commands_applied;
-  std::vector<uint8_t> cmd{uint8_t(Inner::CMD)}; Writer cw(cmd);
-  cw.u64((uint64_t(1) << 32) | 999); cw.u64(999991); cw.u8(1); cw.text("on", MAX_VALUE);
+  // CMD2: catalog epoch, rule digest, canonical symbol index, topic, producer
+  // sequence, dedupe key, the ACTION permit (the grant token), value and grant
+  // token. Symbol 0 is the sorted wall switch, so bulb_a is index 1.
+  std::vector<uint8_t> cmd{uint8_t(Inner::CMD2)}; Writer cw(cmd);
+  cw.u32(1); cw.bytes(digest); cw.u8(1); cw.u8(1);
+  cw.u64((uint64_t(1) << 32) | 999); cw.u64(999991); cw.u64(token);
+  cw.text("on", MAX_VALUE); cw.u64(token);
   inject_pair_request(sim, seed, 1, cmd);
   CHECK(sim.at(1).counters().commands_applied == before + (allowed ? 1 : 0));
   CHECK(lease_rules(sim, 1, 2) == (allowed ? 1 : 0));
-  std::puts("PASS current-role encrypted CMD/read grant; explicit leaf/renewal controls");
+  std::puts("PASS current-role encrypted CMD2/read grant; explicit leaf/renewal controls");
 }
 static void scenario_input_delay(bool change, bool replace = false, bool extended = false) {
   Sim sim; auto ip = scope(IP, LinkType::IP, 508, 1);
@@ -2878,8 +3089,9 @@ static void scenario_own_crashes() {
     CHECK(!f.node->fault() && f.node->revoked() == revoked && f.store.records["credentials"].size() == 281);
     auto writes = f.store.writes; f.reboot(); CHECK(f.store.writes == writes + 1); // ENI2 only.
   }
-  // Each reset write: pending switch, rules clear, ENV clear, final switch.
-  for (size_t step = 1; step <= 4; ++step) for (bool after : {false, true}) {
+  // Each reset write: pending switch, rules clear, custody clear, ENV clear,
+  // final switch. A01's floor clear adds a write only when a floor exists.
+  for (size_t step = 1; step <= 5; ++step) for (bool after : {false, true}) {
     R2Identity f; CHECK(f.node->install_cert(encode_cert(f.own(2, ROLE_REVOKED))) == Install::OK);
     Sim other; auto next = other.sign_cert(1, ROLE_RELAY, 1, f.node->public_key());
     auto old = f.store.records["credentials"];
@@ -2898,7 +3110,8 @@ static void scenario_own_crashes() {
   // not the operation return code. A pending boot must retry cleanup first.
   R2Identity f; Sim other; auto next = other.sign_cert(1, ROLE_RELAY, 1, f.node->public_key());
   f.store.committed.clear(); CHECK(f.node->install_credentials(other.anchor, encode_cert(next)) == Install::OK);
-  auto snapshots = f.store.committed; CHECK(snapshots.size() == 4);
+  // Pending switch, rules clear, custody clear, ENV clear, final switch.
+  auto snapshots = f.store.committed; CHECK(snapshots.size() == 5);
   for (auto &bytes : snapshots) {
     f.store.records = bytes; f.reboot();
     CHECK(!f.node->fault() && f.node->configured() && f.node->anchor() == other.anchor && f.node->epoch() == 0);

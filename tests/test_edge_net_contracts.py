@@ -9,6 +9,7 @@ tests use the same inert HA/native boundaries as the existing suites.
 
 import asyncio
 import importlib
+import importlib.util
 import json
 import re
 import struct
@@ -34,6 +35,19 @@ ICON = PACKAGE / "brand/icon.png"
 EDGE_NET_CPP = ROOT / "components/edge_net/edge_net.cpp"
 NET_NODE_H = ROOT / "components/edge_net_core/net_node.h"
 NET_TYPES_H = ROOT / "components/edge_net_core/net_types.h"
+
+
+def component_constants():
+    # The integration package's __init__ needs Home Assistant, so read its
+    # constants module straight from the file: these contracts must track the
+    # released identity instead of a pinned literal.
+    spec = importlib.util.spec_from_file_location("contracts_edge_net_const", PACKAGE / "const.py")
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+COMPONENT_VERSION = component_constants().COMPONENT_VERSION
 
 # The compact ACK is the bundle-transfer reply: one per 1 KB chunk, so it stays
 # a fixed six-field envelope and carries no firmware identity fields.
@@ -78,7 +92,7 @@ def test_wire_and_ha_protocol_versions_are_the_same_single_version():
 async def test_compact_ack_without_versions_keeps_the_full_status_identity(make_client):
     client, api = await connected(make_client)
     try:
-        full = sample(epoch=2, protocol_version=3, component_version="0.1.0-alpha.1")
+        full = sample(epoch=2, protocol_version=3, component_version=COMPONENT_VERSION)
         api.emit(2, full)
         assert client.status == full
         request = asyncio.ensure_future(client.request("status"))
@@ -92,7 +106,7 @@ async def test_compact_ack_without_versions_keeps_the_full_status_identity(make_
         assert client.status == full
         assert client.status_report.raw == full
         assert client.status_report.protocol_version == 3
-        assert client.status_report.component_version == "0.1.0-alpha.1"
+        assert client.status_report.component_version == COMPONENT_VERSION
         assert client.invalid_messages == 0
     finally:
         await client.disconnect()

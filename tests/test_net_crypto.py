@@ -7,10 +7,12 @@ to exercise the firmware backend on the host.
 """
 
 import asyncio
+import importlib.util
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +20,20 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PORT_FILE = 'libsodium/src/libsodium/crypto_core/ed25519/ref10/ed25519_ref10.c'
+
+
+def component_constants():
+    # The integration package's __init__ needs Home Assistant, so read its
+    # constants module straight from the file: the adapter's reported identity
+    # must stay the single version the integration and net_types.h declare.
+    spec = importlib.util.spec_from_file_location(
+        'net_crypto_edge_net_const', ROOT / 'custom_components/edge_net/const.py')
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+COMPONENT_VERSION = component_constants().COMPONENT_VERSION
 
 
 @pytest.fixture(scope='module')
@@ -215,7 +231,7 @@ async def test_actual_adapter_samples_fence_unchanged_m1_parser_and_rpc(actual_a
     active, inactive, recovered = (samples[name] for name in ('active', 'quarantined', 'recovered'))
     for status in (active, inactive, recovered):
         assert status['protocol_version'] == 3
-        assert status['component_version'] == '0.1.0-alpha.1'
+        assert status['component_version'] == COMPONENT_VERSION
     assert active['epoch'] == 7 and inactive['epoch'] == 0 and not inactive['configured']
     assert len({active['session'], inactive['session'], recovered['session']}) == 3
     assert active['boot'] == inactive['boot'] == recovered['boot']
@@ -270,17 +286,22 @@ async def test_actual_adapter_samples_fence_unchanged_m1_parser_and_rpc(actual_a
         assert api.disconnected and client.status is None and api.sent.empty()
         await client.disconnect()
 
-    # Explicit recovery uses the latest observed inactive incarnation. A real
-    # successful adapter transition now publishes only uncorrelated full status;
-    # it cannot be misreported as success to the old-incarnation mutation caller.
+    # Explicit recovery uses the latest observed inactive incarnation. `credentials`
+    # is session-rotating, so the fresh full sample is expected rather than a fence
+    # violation: the caller keeps waiting for the correlated compact ACK under the
+    # new session. This anonymous reset never sends that ACK, so the outcome is
+    # reported unknown only when the (deliberately short) client timeout expires.
     client, api = await connect(inactive)
     pending = asyncio.create_task(client.request('credentials', anchor=inactive['anchor'], cert='test-only'))
     request = await api.sent.get()
     assert request['session'] == inactive['session']
     assert recovered['request'] == 0
+    started = time.monotonic()
     api.emit(2, recovered)
-    with pytest.raises(controller.NetError, match=r'session changed.*unknown'):
+    assert client.status == recovered  # The new incarnation is accepted while the ACK is pending.
+    with pytest.raises(controller.NetError, match=r'credentials: no reply; outcome may be unknown'):
         await pending
+    assert time.monotonic() - started < 2  # Bounded by the client timeout, never an indefinite stall.
     assert api.disconnected and api.sent.empty()  # No mutation retry.
     await client.disconnect()
     client, api = await connect(recovered)

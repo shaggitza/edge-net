@@ -66,6 +66,7 @@ from .net_mesh import (
     MeshRegistry,
     _PrivateModeRegistry,
     topic_table,
+    wait_owned,
 )
 
 # HA switched websocket validation libraries in Core 2026.10.
@@ -85,21 +86,6 @@ HA_DOMAINS = {'text_sensor': 'sensor'}  # ESPHome entity domain -> HA entity dom
 
 def reason(analysis):
     return analysis.diagnostics[0].message if analysis.diagnostics else 'Requires HA'
-
-
-async def wait_owned(task):
-    """Wait for an owned task to finish before propagating caller cancellation."""
-    cancelled = False
-    try:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-        return task.result()
-    finally:
-        if cancelled:
-            raise asyncio.CancelledError
 
 
 class _StrictStore(Store if isinstance(Store, type) else object):
@@ -148,11 +134,29 @@ def _protocol_view(client):
 
 
 class NetNodeClient(controller.NetNodeClient):
-    async def _request(self, op, accept=('ok',), **fields):
+    async def _request(self, op, accept=('ok',), *, member_host=None, **fields):
         # A newer full status can arrive while a transaction is waiting to send.
         if op != 'status' and (error := _protocol_error(self)):
             raise NetError(error)
+        if member_host is not None:
+            status = self.status
+            configured = status and status.get('configured') is True
+            retiring = status and fields['generation'] == 0 and status.get('credential_present') is True
+            if (not (configured or retiring) or status.get('mode') == 'member'
+                    or tuple(status.get(k) for k in ('anchor', 'node', 'public_key')) != member_host):
+                raise NetError(f'{self.name}: member host enrollment changed')
         return await super()._request(op, accept, **fields)
+
+    async def install_member_checked(self, anchor, node, public_key, member, generation, key, topics, address):
+        fields = {'member': member, 'generation': generation}
+        if generation:
+            assert all(',' not in topic['key'] for topic in topics)
+            fields.update(key=key.hex(), topics=','.join(
+                f"{int(bool(topic['commandable']))}{topic['key']}" for topic in topics))
+            if address:
+                fields['address'] = address
+        return await self.request('member', accept=('ok', 'duplicate'), member_host=(anchor, node, public_key),
+                                  **fields)
 
 
 class Link:
@@ -485,27 +489,60 @@ class NetIntegration:
 
     def _retirement_peer(self, link, record):
         status = link.status
-        return (
-            status.get('configured')
-            and status.get('node') == record['node']
-            and status.get('public_key') == record['public_key']
-            and status.get('anchor') == self.registry.anchor.public_key.hex()
-        )
+        return status.get('configured') and self.registry.status_matches(record, status)
+
+    def revoked_clients(self):
+        """Connected targets, indexed by the location of their revocation."""
+        clients = {}
+        for link in self.links.values():
+            status = link.status
+            if (not status or not link.mac or getattr(link, 'retired', False)
+                    or status.get('mode') == 'member' or _protocol_error(link.client)):
+                continue
+            if (location := self.registry.revoked_location(link.mac, status)) is not None:
+                clients[location] = link.client
+        return clients
+
+    def _retirement_hosts(self, links):
+        online = {}
+        records = self.registry.data['nodes']
+        for link in links:
+            if getattr(link, 'retired', False) or not (status := link.status) or not link.mac:
+                continue
+            node = status.get('node')
+            record = records.get(f'{link.mac}#{node}') or records.get(link.mac)
+            if (record and record['node'] == node
+                    and self.registry.member_host_matches(link.client, node, record['public_key'])):
+                online[node] = link.client
+        return online
 
     def statuses(self):
-        return [client.status for client in self.connected().values()]
+        clients = self.connected()
+        if self._private_modes():  # These statuses are used only by the detached display.
+            return [client.status for client in clients.values()]
+        nodes = self.registry.nodes()
+        return [client.status for mac, client in clients.items()
+                if self.registry.status_matches(nodes[mac], client.status)]
 
     async def joined(self, link):
         self._refuse_private_work()
         if self.stopping or self.removing or not _check_protocol(link):
             return
-        if link.client.status.get('mode') == 'member':
+        client = link.client
+        if client.status.get('mode') == 'member':
             self.changed(None)  # Members are enrolled by reconcile(), once nodes are.
             return
         try:
-            await self.registry.enroll(link.mac, link.name, link.client)
+            if online := self._retirement_hosts((link,)):
+                await self.registry.drain_member_retirements(online)
+            if not (status := client.status):
+                return
+            if (location := self.registry.revoked_location(link.mac, status)) is not None:
+                await self.registry.deliver_revocation(location, client)
+                raise NetError(f'{link.name}: revoked')
+            await self.registry.enroll(link.mac, link.name, client)
             for cert in self.registry.revocations():
-                await link.client.install_cert(cert)
+                await client.install_cert(cert)
             link.error = None
         except NetError as error:
             link.error = str(error)
@@ -691,6 +728,7 @@ class NetIntegration:
     async def sync_members(self):
         """Enrol every connected member device and keep its entry serving it."""
         self._refuse_private_work()
+        await self.registry.drain_member_retirements(self._retirement_hosts(self.links.values()))
         online = {client.status['node']: client for client in self.connected().values() if client.status.get('node')}
         for link in list(self.links.values()):
             status = link.status
@@ -706,6 +744,10 @@ class NetIntegration:
     async def reconcile(self):
         self._refuse_private_work()
         self.scan()
+        for location, client in self.revoked_clients().items():
+            if self.stopping:
+                return
+            await self.registry.deliver_revocation(location, client)
         await self.sync_members()
         async with self.registry.lock:
             if self.stopping:
@@ -1035,10 +1077,11 @@ async def ws_get(integration, _msg):
 async def ws_revoke(integration, msg):
     integration._refuse_private_work()
     if msg['mac'] in integration.registry.data['members']:
-        online = {c.status['node']: c for c in integration.connected().values() if c.status.get('node')}
+        online = integration._retirement_hosts(integration.links.values())
         delivered = await integration.registry.revoke_member(msg['mac'], online)
     else:
-        delivered = await integration.registry.revoke(msg['mac'], integration.connected())
+        clients = integration.connected() | integration.revoked_clients()
+        delivered = await integration.registry.revoke(msg['mac'], clients)
     integration.changed(None)
     return {'delivered': delivered, **integration.view()}
 

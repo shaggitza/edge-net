@@ -38,12 +38,25 @@ class StoreProbe : public NetComponent {
     for (auto &m : member_list_) if (m.record.member == id) return m.record.generation;
     return 0;
   }
+  void status() { report(); }
   void native(esphome::switch_::Switch &s) {
     config_.topics.push_back({1, TopicKind::STATE, true, true, "switch.native", false});
     sources_.push_back({1, Type::SWITCH, &s, "native"});
   }
   void attach(Link *link) { member_link_ = link; }
 };
+// H03/H04: an install/remove rebuild completes with one compact correlated ACK
+// under the fresh session, never the full diagnostic status report.
+static void member_rebuild_ack(const std::string &reply, uint32_t request, const char *result,
+                               const std::string &session, uint32_t node, uint32_t epoch) {
+  CHECK(session.size() == 16);
+  for (char c : session) CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+  auto expected = "{\"schema\":2,\"request\":" + std::to_string(request) +
+      ",\"result\":\"" + result + "\",\"session\":\"" + session + "\",\"node\":" +
+      std::to_string(node) + ",\"epoch\":" + std::to_string(epoch) + "}";
+  CHECK(reply == expected);
+  CHECK(reply.find("\"topics\"") == std::string::npos && reply.find("\"counters\"") == std::string::npos);
+}
 struct Fixture {
   StoreProbe c;
   SodiumCrypto crypto;
@@ -69,11 +82,21 @@ struct Fixture {
   }
   std::string issue(const std::string &op, const std::string &fields = "") {
     auto context = c.session(); auto publications = reply.publications;
-    c.request("{\"schema\":2,\"request\":" + std::to_string(++request) + ",\"session\":\"" +
+    auto request_id = ++request;
+    c.request("{\"schema\":2,\"request\":" + std::to_string(request_id) + ",\"session\":\"" +
               context + "\",\"op\":\"" + op + "\"" + fields + "}");
     if (context != c.session()) {
-      CHECK(reply.publications == publications);
-      CHECK(status.state.find("\"request\":0,") != std::string::npos);
+      if (op == "member") {
+        // A successful rebuild publishes exactly one compact correlated ACK
+        // under the fresh session; the ordinary uncorrelated full status still
+        // follows (callers keep the historical "unknown" outcome).
+        CHECK(reply.publications == publications + 1);
+        member_rebuild_ack(reply.state, request_id, "ok", c.session(), c.node().id(), c.node().epoch());
+        c.status();
+      } else {
+        CHECK(reply.publications == publications);
+        CHECK(status.state.find("\"request\":0,") != std::string::npos);
+      }
       return "unknown";
     }
     CHECK(reply.publications == publications + 1);

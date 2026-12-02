@@ -1,7 +1,7 @@
 # Limits
 
-These are the real, enforced bounds of the preview, followed by the honest statement of what
-has and has not been verified.
+These bounds apply to the preview. The [validation table](#what-is-verified-where)
+distinguishes host tests, Docker HA integration, cross-compilation and physical qualification.
 
 ## Protocol bounds
 
@@ -24,7 +24,7 @@ test, so a change on one side fails CI instead of drifting.
 | `MAX_VALUE` | 32 B | One topic value (`on`, `21.5`, …) |
 | `MAX_MULTICAST` | 8 | Destinations per publication packet |
 | `MAX_BINDINGS` | 32 | Topic entries one executor may hold at one peer |
-| `MAX_MESH_RULES` | **48** | Rules in the catalog — the whole house, not per node |
+| `MAX_MESH_RULES` | **48** | Rules in the mesh-wide catalog |
 | `MAX_RULE_BYTES` | 4096 | One encoded rule |
 | `MAX_RULE_MEMORY` | **32768 B (32 KiB)** | All rules held by one node |
 | `MAX_BUNDLE` | 34816 B | Catalog + every rule (HA upload, keeper record) |
@@ -36,7 +36,9 @@ test, so a change on one side fails CI instead of drifting.
 | `MAX_EPOCH` | 2³¹−1 | Catalog epoch ceiling; reaching it requires a new anchor |
 | `KEEPERS` | 3 | Always-powered nodes the mesh elects to persist the bundle |
 | `KEEPER_SETTLE` | 30 s | How long an election must hold before a keeper writes to flash |
-| `KEEPER_HANDOVER` | 10 min | Grace before a no-longer-elected node drops its copy |
+| `KEEPER_HANDOVER` | 10 min | Minimum wait before starting a durable handoff |
+| ACTION horizon | 30 s | Remote command deadline and upper bound on the receiver's ACTION grant |
+| Management result cache | 4 slots, 60 s TTL | Completed mutation ACKs. Saturation returns BUSY before mutation. |
 | `MAX_MEMBERS` (per entry) | 8 | Members one entry node serves |
 | `MAX_MEMBER_TOPICS` | 8 | Topics one member exports |
 | Desired-state entries | 128 per node | Held in RAM by keepers |
@@ -55,11 +57,15 @@ Timing on the wire: HELLO every 2 s, database sync rate-limited to 6 s, LSA refr
   refuses an older sequence from the *same* executor, but between two different executors
   during a failover overlap there is no order, only dedupe of the same event.
 - **Dedupe is same-event only.** It prevents the same (rule, triggering publication, step)
-  from being applied twice. It is not exactly-once physical actuation.
+  from being applied twice while the dedupe record survives.
 - **Every node holds every rule (≤ 32 KiB + catalog).** There is no per-node rule placement.
-- **A rule returns to HA only when every possible holder agrees.** An unreachable candidate
-  keeps the rule `pending` forever, and `pending` means it runs nowhere. That is the safety
-  trade-off, not a bug.
+- **Handback requires durable retirement.** An unreachable candidate without a
+  sufficient durable `retired_epoch` keeps the HA guard `pending`. An isolated node
+  may still hold the previous catalog. Home Assistant enables its automation only
+  after it durably clears the leaving record.
+- **Former keepers can hold extra flash copies.** All three current successors must
+  acknowledge durable custody before the former keeper can erase its bundle. If
+  evidence is missing, it retains the copy even after the handoff timer expires.
 - **Guards live in `automations.yaml`.** The integration writes the guard under the
   automation editor's own lock. If a future Home Assistant changes that internal, the
   integration warns and falls back to compare-before-write. A tool that edits the file
@@ -68,13 +74,13 @@ Timing on the wire: HELLO every 2 s, database sync rate-limited to 6 s, LSA refr
   on the mesh.
 - **Members are I/O only.** They never fall back to Home Assistant, and they reach the mesh
   through exactly one entry node.
-- **A node that is offline cannot be revoked.** Its old catalog stays on it until it returns
-  or is powered off for good.
+- **An offline node cannot confirm self-revocation.** Its old catalog stays on it
+  while isolated, and HA keeps the outstanding fence for delivery on reconnect.
 - **Rule contents are size-bounded, not expressive.** Templates, areas/devices as targets,
   time triggers, and rules that would overflow the 32 KiB memory stay in Home Assistant.
-- **Rule ID remapping.** Desired-state entries and kept lights are keyed by firmware entity
-  order, so a firmware update that reorders lights can receive one stale entry for the wrong
-  light.
+- **Desired-state recovery.** The owner checks the stored topic identity and producer
+  order when recovering its metadata. A keeper replica cannot cause a physical write
+  merely because the owner rebooted or reconnected.
 
 ## Platform limits
 
@@ -88,53 +94,43 @@ Timing on the wire: HELLO every 2 s, database sync rate-limited to 6 s, LSA refr
 
 ## What is verified where
 
-| Behaviour | Simulated (host C++) | ESPHome Host lab | ESP32 / BK7231T / ESP8266 |
+| Evidence | Scope |
+| --- | --- |
+| Host/simulator (ASan/UBSan) | Focused Phase 4 probes for arming, topology freshness, bundle admission, retirement, command/desired ordering, keeper custody and management. |
+| Live Docker Home Assistant 2026.10.2 E2E | Earlier Phase 4 run with ESPHome Host nodes. It passed signed deployment, execution with HA stopped, reconnection, handback and legacy migration. The full Phase 4 rerun is pending. |
+| Compile-only firmware matrix | ESP32-IDF, ESP32-Arduino, ESP32-C3, ESP32-Zigbee gateway, ESP8266 member and BK7231T. |
+| Physical bench (G2) | Pending. At least four always-powered nodes and one member on owner-supplied hardware, power-cut flash endurance, RF timing, hardware clock drift qualification and member-side CAPS negotiation. |
+
+| Behaviour | Simulated (host C++) | ESPHome Host lab | Physical targets |
 | --- | --- | --- | --- |
 | Link-state routing, leaf never transit, relay loss/return | yes | yes | compile only |
-| Forged HELLO/LSA, foreign anchor | yes | forged certificate refused | compile only |
+| Forged HELLO/LSA, foreign anchor | yes, including unsigned HELLO boot changes | forged certificate refused | compile only |
 | Revocation persisted before effect, survives reboot, self-revoked stops | yes | through HA, delivered to every node | compile only |
 | Fragmentation to a 27-byte MTU under loss | yes (10 % loss) | emulated BLE segment | compile only |
 | Rule-derived subscriptions and commands, leases re-checked | yes | yes | compile only |
 | Holds, cancellation, conditions, events at-least-once | yes | holds/conditions | compile only |
 | Rules fetched from neighbours after restart | yes | RAM nodes killed with HA stopped | compile only |
 | Keeper persists bundle before acknowledging, restores it | yes | keeper restarted with HA stopped | compiled, **never run** |
-| Keeper election, settle, re-election, handover | yes | three keepers agreed on every node | not deployed |
+| Keeper election, settle, re-election, handoff | yes, including three durable successor receipts | three keepers agreed on every node in earlier lab runs | compile only |
 | Failover, dedupe at the actuator | yes | failover ran, but no overlap occurred, so dedupe is **simulation-only** | compile only |
 | Publisher reboot: key catch-up, new sequence | yes | switch restarted with HA stopped | compile only |
 | HA restart keeps placement | registry unit test | HA restarted, guards returned `on_device` | — |
-| Older command vs newer from the same executor | yes (forced reorder) | not forced | compile only |
+| Older command vs newer from the same executor | yes (forced reorder). Owner recovery was probed separately. | not forced | compile only |
 | Member enrolment, entry by trial, member entities as topics | protocol sim | yes, on the IP segment | ESP8266 compile only |
 | Zigbee2MQTT gateway | — | emulated bridge (broker + fake devices) | compile only |
 | Real BLE advertisements, Thread radio, Zigbee coordinator | — | — | **not verified** |
 
-Nothing here has run on a physical device or a real radio. Real BLE, Thread (the current
-`ieee802154` scope is an IPv4-backed UDP adapter, not IPv6/radio) and OTA rollback on device
-are unverified. Uploading is owner-gated and outside this preview.
+The R07 48-rule install fixture measured 127,816 bytes (127.8 KB) of peak host
+allocation with 32,768 bytes of encoded rules. Injected allocation failures during
+decode preserved the active bundle. Target heap and concurrent workloads require
+bench measurements.
 
-## Open protocol items before a release candidate
+Real BLE, Thread radio and on-device OTA rollback remain unverified. The current
+`ieee802154` scope uses an IPv4-backed UDP adapter. Physical runs require owner-supplied
+devices, reviewed board profiles and verified serial/USB recovery.
 
-The protocol safety ledger (G1) is **not closed**. Until it is, do not treat the mesh as a
-safety system for anything that matters. The open items:
+## Remaining release gates
 
-| Item | What is missing |
-| --- | --- |
-| **A01** | Durable relinquishment witness: a stale flash restore after handback is still possible |
-| **A02** | Revocation fence before Home Assistant handback |
-| **A03b** | Reconnect drain for revoked members |
-| **A04** | Receiver-side rule/binding fence and ACTION expiry |
-| **D01** | Positively acknowledged keeper durability handoff before former keepers delete their copies |
-| **V02** | Same-producer ordering under delay |
-| **V03** | A reboot leaves cached values and holds usable |
-| **V04** | `armed()` is display-only, not yet an admission gate |
-| **T03** | Origin freshness and expiry tombstones for LSAs |
-| **R07** | Decoded-allocation admission bound |
-
-Partially implemented, full invariant not closed: **H03** (compact ACK only for
-begin/chunk/commit; replies still travel through a text sensor), **H04** (firmware
-API/resource accounting), **A03** (revocation drain), **R01–R06** (containment and broadcast
-fixes present; whole-database topology repair and send-failure progress still open), **N01**
-(no WAN/DNS/NTP-disabled or numeric-vs-`.local` verification).
-
-Closing these is Phase 4. Physical bench validation is Phase 5 and requires owner-supplied
-hardware with verified serial/USB recovery. A `1.0` claim needs both, plus independent
-review.
+G1 still needs selective topology repair and send-backpressure handling (R01/R06)
+and a full integration rerun. G2 covers physical bench validation. The design
+captures the qualification scope. See [Phase 4 protocol safety design](protocol-safety-design.md).

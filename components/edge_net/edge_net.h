@@ -94,7 +94,7 @@ class SocketLink : public Link {
   bool open();
   void learn(Map<uint8_t, Peer> &table, uint8_t id, uint32_t address);
   const Peer *fresh(const Map<uint8_t, Peer> &table, uint8_t id) const;
-  void transmit(const std::vector<uint8_t> &datagram, uint32_t address);
+  bool transmit(const std::vector<uint8_t> &datagram, uint32_t address);
 
   NetComponent *parent_;
   uint8_t scope_;
@@ -275,9 +275,20 @@ class NetComponent : public Component, public Platform {
   void collect_topics();
   void watch(const Source &source);
   void seed(const Source &source);
-  void report(uint32_t request = 0, const char *result = "ok");
+  void report(uint32_t request = 0, const char *result = "ok", const JsonText *client = nullptr);
   void acknowledge(uint32_t request, const char *result = "ok");
-  void complete_mutation(uint32_t request, const std::string &context, const char *result = "ok", bool compact = false);
+  void publish_compact(const char *payload);
+  const char *apply_mutation(const FlatJson &root, const JsonText &op, const JsonText *client);
+  struct MutationReceipt {
+    uint64_t completed_at{0};
+    uint32_t request{0};
+    char session[17]{}, client[33]{};
+    Digest digest{};
+    char ack[256]{};  // Empty while the request is executing.
+  };
+  std::array<MutationReceipt, 4> receipts_{};
+  const JsonText *compact_client_{nullptr};  // Set only during formatting, before any SDK callback.
+  char compact_reply_[256]{};  // Formatting scratch, copied before any SDK callback.
   bool load_members();
   bool save_members(const Vec<Member> &members);
   void add_member_topics();
@@ -285,6 +296,7 @@ class NetComponent : public Component, public Platform {
   bool start_node();
   static bool powered_on();
   void rotate_management_session();
+  void clear_staged();
   void observe_management_authority();
   void service_rx();
   const char *member_request(const FlatJson &root);
@@ -335,6 +347,9 @@ class NetComponent : public Component, public Platform {
   std::vector<uint8_t> staged_;
   uint32_t staged_size_{0};
   Digest staged_digest_{};
+  char staged_client_[33]{};
+  char staged_session_[17]{};
+  uint64_t staged_at_ms_{0};
 };
 }  // namespace esphome::edge_net
 #endif  // USE_EDGE_NET_MEMBER

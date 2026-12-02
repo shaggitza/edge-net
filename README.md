@@ -7,14 +7,13 @@ Home Assistant is not there: the rules sit in the mesh's RAM, the mesh elects it
 executors and its own keepers, and control returns to Home Assistant only when it is safe
 for it to run again.
 
-> **Developer preview — `v0.1.0-alpha.1`**
+> **Developer preview — `v0.2.0-beta.1`**
 >
-> Verified in simulation (host C++ with lossy links) and in an ESPHome Host container lab
-> (real UDP, real encrypted API, Home Assistant started and stopped). Compile-verified for
-> ESP32 (ESP-IDF and Arduino), ESP32-C3, ESP8266 members and BK7231T. Protocol safety
-> hardening (Phase 4) and physical hardware bench validation (Phase 5) are in progress.
-> Nothing here has run on real radios or physical devices yet, and the open protocol
-> limitations in [docs/limits.md](docs/limits.md) are real. **Not for production.**
+> The Phase 4 (G1) hardening ships in this preview: host/simulator tests pass under
+> ASan/UBSan and the live Docker Home Assistant 2026.10.2 E2E suite is verified.
+> Physical MCU bench validation (G2) is still pending, and every physical firmware
+> target remains compile-only. This preview is for lab use.
+> See [Limits](docs/limits.md#what-is-verified-where).
 
 ## What it is
 
@@ -36,23 +35,23 @@ for it to run again.
    one signed `ENU1` bundle with an `ENM1` catalog that carries an epoch.
 2. **Firmware holds an acknowledged derived snapshot.** A node acknowledges what it holds
    and reports the epoch it has. Home Assistant never enables its own copy because a device
-   *looks* offline; a rule returns to Home Assistant only after **every** enrolled node that
-   could run it (its candidates, or every always-powered node for an open rule) reports a
-   later epoch.
+   *looks* offline. A rule returns to Home Assistant only after every possible holder
+   (its candidates, or all enrolled always-powered nodes for an open rule) proves it
+   durably retired the old epoch and Home Assistant saves the handback.
 3. **Every node holds the catalog and rules in RAM**, and rules create the subscriptions and
-   command destinations themselves. Flash copies exist only on the elected keepers.
+   command destinations themselves. The elected keepers persist the bundle.
 4. **The mesh elects three keepers itself** — the steadiest relaying nodes, ties broken by
-   lowest node ID. Only the elected keepers keep the bundle in flash; a node that is handed a
-   bundle persists it before acknowledging and drops it again if it is not elected. A node
-   that reboots fetches the catalog and the rules it is missing from its neighbours.
+   lowest node ID. A keeper persists the bundle before acknowledging it. A former
+   keeper retains its copy until all three elected successors attest durable custody
+   of the verified catalog. A rejoining node fetches missing rules from its neighbours.
 5. **The mesh elects the executor itself** — the willing, live node with the shortest
    critical path between the rule's trigger and the actuator it commands. Failover happens
    only inside the mesh; Home Assistant never takes a mesh rule back because a node is
    offline, and actuators drop duplicate actions during an overlap.
 6. **Home Assistant guards prevent double execution.** Every managed automation gets one
    extra first condition on `sensor.edge_guard_<automation id>`, which is only `in_ha`
-   while no node can hold the rule. While a deploy or handback is in flight the guard reads
-   `pending` and neither side runs it.
+   after Home Assistant confirms authority to run the rule. A `pending` guard blocks
+   Home Assistant while deployment or handback remains unresolved.
 
 ## Install in five minutes
 
@@ -68,7 +67,7 @@ Details, manual install and guard/label semantics: [docs/install-ha.md](docs/ins
 
 ```yaml
 external_components:
-  - source: github://shaggitza/edge-net@v0.1.0-alpha.1
+  - source: github://shaggitza/edge-net@v0.2.0-beta.1
     components: [edge_net, edge_net_core, edge_native_core]
 
 api:
@@ -95,6 +94,7 @@ Platform support, required options and the self-contained examples: [docs/instal
 | [docs/limits.md](docs/limits.md) | Exact protocol bounds and what is simulated, lab-verified or compile-only |
 | [docs/compatibility.md](docs/compatibility.md) | Protocol/format/version matrix and platform matrix |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common setup failures and what they mean |
+| [CHANGELOG.md](CHANGELOG.md#020-beta1---2026-12-02) | `0.2.0-beta.1` protocol safety changes |
 
 ## Requirements
 
@@ -106,18 +106,17 @@ Platform support, required options and the self-contained examples: [docs/instal
 - At least one always-powered node. Real autonomy needs a handful of them; keeper election
   and failover are only shaken out with several.
 
-## Status, honestly
+## Validation status
 
 | Evidence | What it covers |
 | --- | --- |
-| Simulated (host C++, ASan/UBSan) | Routing, loss and partitions, fragmentation at a 27-byte MTU, forged packages, revocation, keeper election and handover, failover, dedupe, rule edits |
-| ESPHome Host container lab | Real UDP segments, real encrypted API, HA started/stopped, keeper restart, executor failover, member enrolment, Zigbee2MQTT gateway against an emulated bridge |
-| Compile-only | ESP32 IDF/Arduino, ESP32-C3, BK7231T, ESP8266 member, plus firmware size reports |
-| Not verified at all | Real BLE advertisements, Thread (IEEE 802.15.4) radio, physical hardware, OTA rollback on device |
+| Host/simulator (ASan/UBSan) | Routing under loss, execution and lease fences, revocation, keeper election and durable handoff, failover, dedupe and allocation-failure injection |
+| Live Docker Home Assistant 2026.10.2 E2E | Earlier Phase 4 pass with ESPHome Host nodes on UDP and encrypted native API. Covered signed bundle deployment, mesh execution with HA stopped, reconnection, handback and legacy migration. |
+| Physical-target build matrix (compile-only) | ESP32-IDF, ESP32-Arduino, ESP32-C3, ESP32-Zigbee gateway, ESP8266 member and BK7231T |
+| Pending physical bench (G2) | At least four always-powered nodes and one member on owner-supplied hardware, power-cut flash endurance, RF timing, hardware clock drift and member-side CAPS negotiation |
 
-See [docs/limits.md](docs/limits.md) for the open protocol items that must close before a
-release candidate, and [docs/compatibility.md](docs/compatibility.md) for the exact versions
-this preview speaks.
+The [limits](docs/limits.md) describe the test coverage and remaining gates. The
+[compatibility matrix](docs/compatibility.md) lists versions and build targets.
 
 ## License
 

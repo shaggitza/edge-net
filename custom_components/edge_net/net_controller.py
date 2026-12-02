@@ -26,6 +26,11 @@ REPLY = 'Edge net reply'
 STATUS = 'Edge net status'
 MAX_MESSAGE = 256 * 1024  # Bounded diagnostic JSON, not an unbounded reply queue.
 MAX_REQUEST_ID = 2147483647
+# A context-changing mutation may ACK success under a fresh management session
+# (or the pre-rebuild session it was sent with); §4g requires reconciling under
+# that fresh authority instead of calling the valid ACK indeterminate.
+SESSION_ROTATING = frozenset({'credentials', 'member', 'downgrade'})
+ROTATING_SUCCESS = frozenset({'ok', 'duplicate'})
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -64,18 +69,21 @@ class NodeStatus:
     raw: dict
     protocol_version: int | None = None
     component_version: str = ''
+    retired_epoch: int | None = None  # Durable relinquishment floor (None on legacy firmware).
 
     @classmethod
     def from_message(cls, message):
         """Build a view from a validated full status message (may be absent)."""
         if not isinstance(message, dict):
-            return cls(raw={}, protocol_version=None, component_version='')
+            return cls(raw={}, protocol_version=None, component_version='', retired_epoch=None)
         protocol = message.get('protocol_version')
         component = message.get('component_version')
+        retired = message.get('retired_epoch')
         return cls(
             raw=message,
             protocol_version=protocol if type(protocol) is int else None,
             component_version=component if isinstance(component, str) else '',
+            retired_epoch=(retired if type(retired) is int and 0 <= retired <= 0xFFFFFFFF else None),
         )
 
     @property
@@ -104,6 +112,9 @@ class NetNodeClient:
         self.on_status = on_status
         self.on_stop = on_stop  # async (expected: bool) -> None, when the connection ends.
         self.sequence = secrets.randbelow(1 << 30)
+        self._client_id = secrets.token_hex(16)
+        self._client_ack = False
+        self._active_session = None  # Mutation context can advance before the next full sample.
         self.status = None
         self.status_received_at = None  # Monotonic time of the last accepted FULL sample.
         self.action = None
@@ -112,7 +123,7 @@ class NetNodeClient:
         self._stopped = asyncio.Event()
         self._stop_task = None  # Owned once-only external notification, outside transaction ownership.
         self._close_task = None  # Owned forced native teardown; never waits on consumer hooks.
-        self._pending = None  # At most one (captured request ID, Future, session, revision).
+        self._pending = None  # At most one (request ID, Future, session, revision, op, client ACK).
         self._revision = 0
         self._sessions = set()  # Bounded retired-session fence for this native connection.
         self.invalid_messages = 0
@@ -146,6 +157,7 @@ class NetNodeClient:
         if self._stopped.is_set():
             return
         self._stopped.set()
+        self._active_session = None
         self.status = None
         self.status_received_at = None
         self._notify_status()
@@ -247,7 +259,8 @@ class NetNodeClient:
             return False
         if not integer(message.get('node')) or message['node'] > 255:
             return False
-        for key in ('epoch', 'boot', 'persisted', 'roles', 'member', 'entry', 'via', 'generation'):
+        for key in ('epoch', 'boot', 'persisted', 'roles', 'member', 'entry', 'via', 'generation',
+                    'retired_epoch'):
             if key in message and not integer(message[key]):
                 return False
         for key in ('mode', 'fault', 'public_key', 'anchor'):
@@ -312,6 +325,18 @@ class NetNodeClient:
                     return False
         return True
 
+    def _observe_session(self, session):
+        if session == self._active_session:
+            return True
+        if session in self._sessions:
+            return False
+        if len(self._sessions) >= 16:
+            self._invalidate()  # Require a fresh connection instead of unbounded history.
+            return False
+        self._sessions.add(session)
+        self._active_session = session
+        return True
+
     def _full_status(self, message):
         """Whole samples only: ACK epochs are never mixed with older topics.
 
@@ -324,21 +349,17 @@ class NetNodeClient:
             return
         session = message['session']
         previous = self.status
-        if previous and session != previous['session'] and session in self._sessions:
-            return
+        previous_session = self._active_session
         if previous and session == previous['session'] and message.get('epoch', 0) < previous.get('epoch', 0):
             return
-        if session not in self._sessions:
-            if len(self._sessions) >= 16:
-                self._invalidate()  # Require a fresh connection instead of unbounded history.
-                return
-            self._sessions.add(session)
+        if not self._observe_session(session):
+            return
         self.status = message
         self.status_received_at = time.monotonic()
         self._revision += 1
-        if previous and session != previous['session'] and self._pending:
-            _, future, expected, _ = self._pending
-            if expected and not future.done():
+        if previous_session and session != previous_session and self._pending:
+            _, future, expected, _, op, _ = self._pending
+            if expected and op not in SESSION_ROTATING and not future.done():
                 future.set_exception(NetError(f'{self.name}: mesh session changed; outcome may be unknown'))
         self._notify_status()
 
@@ -363,7 +384,28 @@ class NetNodeClient:
         if pending is None or message['request'] != pending[0] or pending[1].done():
             self.unsolicited_replies = min(self.unsolicited_replies + 1, MAX_REQUEST_ID)
             return  # Unsolicited full replies are not status samples either.
-        _, future, _, revision = pending
+        _, future, expected, revision, op, scoped = pending
+        if op == 'status' and 'client_ack' in message:
+            if message['client_ack'] != self._client_id:
+                self.unsolicited_replies = min(self.unsolicited_replies + 1, MAX_REQUEST_ID)
+                return
+            self._client_ack = True
+        if op != 'status':
+            session = message['session']
+            client = message.get('client')
+            if scoped:
+                # The firmware keeps the compact ACK at six fields. Strip the
+                # recipient suffix before exposing the session to callers.
+                session, _, client = session.rpartition(':')
+            bound = client == self._client_id
+            wrong_client = (scoped or 'client' in message) and not bound
+            rotated_success = (bound and op in SESSION_ROTATING
+                               and message['result'] in ROTATING_SUCCESS)
+            if wrong_client or not session or (session != expected and not rotated_success):
+                self.unsolicited_replies = min(self.unsolicited_replies + 1, MAX_REQUEST_ID)
+                return
+            if scoped:
+                message['session'] = session
         future.set_result(message)
         if revision == self._revision:
             self._full_status(message)
@@ -392,6 +434,11 @@ class NetNodeClient:
         """Firmware component version, or '' on a build that omits it."""
         return self.status_report.component_version
 
+    @property
+    def retired_epoch(self):
+        """Durable catalog relinquishment floor, or None on legacy firmware."""
+        return self.status_report.retired_epoch
+
     async def request(self, op, accept=('ok',), **fields):
         async with self._transaction:
             return await self._request(op, accept, **fields)
@@ -414,24 +461,36 @@ class NetNodeClient:
             raise NetError(f'{self.name}: request IDs exhausted; reconnect required')
         self.sequence += 1
         request_id = self.sequence
-        session = self.status['session'] if self.status else None
-        payload = {**fields, 'schema': 2, 'request': request_id, 'op': op}
+        session = self._active_session
+        scoped = op != 'status' and self._client_ack
+        payload = {**fields, 'schema': 2, 'request': request_id, 'op': op, 'client': self._client_id}
         if op != 'status':
             payload['session'] = session
+        if op == 'status' or scoped:
+            payload['client_ack'] = True
         future = asyncio.get_running_loop().create_future()
-        self._pending = (request_id, future, session, self._revision)
+        self._pending = (request_id, future, session, self._revision, op, scoped)
         try:
             async with asyncio.timeout(self.timeout):
                 await self._live(self.client.execute_service(self.action, {'payload': json.dumps(payload)}))
                 received = await self._live(future)
+            # A correlated rotating success can straddle a fresh full sample.
+            # Other results are definitive only while the dispatched session holds.
+            rotates = op in SESSION_ROTATING and received['result'] in ROTATING_SUCCESS
+            if session and not rotates and (received['session'] != session or self._active_session != session):
+                raise NetError(f'{self.name}: mesh session changed; outcome may be unknown')
+            # A newer full sample may already have advanced the session.
+            if rotates and self._active_session == session:
+                new_session = received['session'].split(':', 1)[0]
+                if new_session:
+                    self._observe_session(new_session)
             if received['result'] not in accept:
                 # Unknown result strings are not safe to echo (even from an
                 # authenticated peer). Preserve the useful known refusal names.
                 result = received['result']
-                known = {'invalid', 'conflict', 'failed', 'incomplete', 'stale', 'refused', 'full', 'untrusted'}
+                known = {'invalid', 'conflict', 'failed', 'incomplete', 'stale', 'refused', 'full',
+                         'untrusted', 'busy'}
                 raise NetRefused(f'{self.name}: {op} -> {result if result in known else "refused"}')
-            if session and (received['session'] != session or not self.status or self.status['session'] != session):
-                raise NetError(f'{self.name}: mesh session changed; outcome may be unknown')
             return received
         except NetRefused:
             raise

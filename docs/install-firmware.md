@@ -41,7 +41,7 @@ api:
 logger:
 
 external_components:
-  - source: github://shaggitza/edge-net@v0.1.0-alpha.1
+  - source: github://shaggitza/edge-net@v0.2.0-beta.1
     components: [edge_net, edge_net_core, edge_native_core]
 
 edge_net:

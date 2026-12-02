@@ -837,7 +837,14 @@ def test_actual_1533_save_callbacks_reexecuted_not_inherited_audit(audit, caplog
     assert not client.status["configured"]
     reg._save = saved
     run(reg.set_mode("unrelated", "action"))
-    assert (audit.count, audit.gen0, audit.member0, audit.epoch0, audit.signed) == (1533, 79, 1, 1523, 10)
+    # A03b also saves durable member intent before each host mutation: the
+    # host_journal grant intent and the unordered-delete fence. That adds five
+    # epoch-0 callbacks to the historical 1533 (all inside the replayed
+    # test_net_mesh enrolment/retirement cases), so 1538 and 1528.
+    # W6-DS1 added five more epoch-0 callbacks: two A02 `fenced=True` saves
+    # (epoch-0 callbacks, hence 1528 -> 1530) and three A01 durable `release()`
+    # saves (signed-member callbacks, hence 10 -> 13), so 1538 -> 1543.
+    assert (audit.count, audit.gen0, audit.member0, audit.epoch0, audit.signed) == (1543, 79, 1, 1530, 13)
     assert len(caplog.records) == 1
     assert caplog.records[0].getMessage() == "Mesh registry schema 2 replaced; every mesh node will re-enrol"
 
@@ -856,8 +863,11 @@ def test_actual_exhaustion_revoked_null_and_empty_topics(audit):
             if generation > 65535:
                 raise existing.controller.NetRefused("synthetic")
             await super().install_member(member, generation, key, topics, address)
-    online[2] = BoundedEntry(77)
-    online[2].status["node"] = 2
+    # A03b resolves an active host only through its enrolled identity, so this
+    # stand-in must carry node 2's pinned key, anchor and configured flag;
+    # otherwise the refusal under test would be replaced by an identity error.
+    online[2] = BoundedEntry(2)
+    online[2].status.update(node=2, configured=True, anchor=reg.anchor.public_key.hex())
     with pytest.raises(existing.controller.NetRefused):
         run(reg.enroll_member("m", "synthetic", client, online, existing.member_lookup, now=100))
     assert saved.copies[-1]["members"]["m"]["generation"] == 65536
@@ -868,14 +878,26 @@ def test_actual_exhaustion_revoked_null_and_empty_topics(audit):
     with pytest.raises(net.NetModelError):
         run(reg.revoke("a", {}))
     run(reg.set_mode("unrelated", "action"))
-    assert reg.data["nodes"]["a"]["revoked"] and reg.data["nodes"]["a"]["revocation"] is None
-    check(saved.copies[-1], H | C | W)
+    # A02 revoke builds the signed certificate before it replaces the record
+    # (atomic copy-on-write), so a generation overflow refuses while the node is
+    # still enrolled: no half-mutated revoked/None-revocation record is left
+    # behind, and no save observes one.
+    assert not reg.data["nodes"]["a"]["revoked"] and reg.data["nodes"]["a"]["revocation"] is None
+    assert reg.data["nodes"]["a"]["generation"] == 0xFFFFFFFF
+    # The later checkpoint therefore persists a healthy H-only record, not the
+    # legacy corrupt one (unrepresentable generation + C/W credential gaps).
+    check(saved.copies[-1])
     audit.phase = "empty-topics-before-refusal"
     reg, saved, entries, online = existing.entry_registry()
     entries["e1"].refuse = True
     with pytest.raises(existing.controller.NetError):
         run(reg.enroll_member("m", "synthetic", existing.FakeMember([]), online, existing.member_lookup, now=-1.5))
-    assert saved.copies[-1]["members"]["m"]["since"] == 0
+    # Persist-before-publish saves that intent record before the host can refuse,
+    # so it already carries the requested `now` (clamped by the clock-restart
+    # guard) instead of the historical 0, which only later code wrote after a
+    # successful enrolment. `synced`/topics still show nothing was published.
+    assert saved.copies[-1]["members"]["m"]["since"] == -1.5
+    assert not saved.copies[-1]["members"]["m"]["synced"] and saved.copies[-1]["members"]["m"]["topics"] == []
     check(saved.copies[-1], H | W)
     assert audit.count == 20
 
@@ -922,7 +944,9 @@ def test_actual_partial_hosts_retire_failures_s01_s02_and_leaving_union(audit):
     run(reg.deploy([second], []))
     run(reg.deploy([], []))
     assert reg.data["leaving"]["switch-on"]["candidates"] == list(range(1, 9))
-    assert audit.count == 52
+    # 53, not the historical 52: A03b also persists the unordered-delete fence
+    # (host_journal[node].deleting) before retrying a failed host removal.
+    assert audit.count == 53
 
 
 def test_actual_member_enrol_refusal_after_host_ack_then_retry(audit):
@@ -944,7 +968,14 @@ def test_actual_member_enrol_refusal_after_host_ack_then_retry(audit):
     run(reg.enroll_member("m", "synthetic", client, online, existing.member_lookup, now=-1.5))
     assert reg.data["members"]["m"]["since"] == -1.5
     check(saved.copies[-1])
-    assert audit.count == 10
+    # 11 callbacks, not the historical 10: persist-before-publish `_save_members`
+    # writes the durable intent (host journal, clamped `since`) before any host or
+    # member mutation. The retry pass clamps `since` 0 -> -1.5 through the
+    # clock-restart guard, so it persists that clamped record before enrolling and
+    # again after it, where the old in-place mutation saved only once.
+    # 6 node enrol callbacks + 2 member callbacks on the refused pass (pre-grant
+    # intent, post-ACK `synced`) + 1 unrelated mode checkpoint + 2 on retry.
+    assert audit.count == 11
 
 
 def test_temporal_stale_root_is_consistent_not_freshness(data):

@@ -22,7 +22,7 @@ using NodeId = uint8_t;
 // as packet[2] (`VERSION`); the two must stay equal, and net_node.h asserts it
 // because this header is the only one a member build shares with a node build.
 static constexpr uint8_t PROTOCOL_VERSION = 3;
-static constexpr const char *COMPONENT_VERSION = "0.1.0-alpha.1";
+static constexpr const char *COMPONENT_VERSION = "0.2.0-beta.1";
 
 // Sorting for the node's small bounded arrays (at most MAX_NODES-sized lists).
 // std::sort instantiates introsort, heapsort and insertion sort for every
